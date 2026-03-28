@@ -1,12 +1,18 @@
 fastapi~=0.128.7
+uvicorn==0.42.0
+python-multipart
 python-dotenv
-livekit
-livekit-agents[silero,turn-detector]~=1.3
-livekit-plugins-deepgram
-livekit-plugins-elevenlabs
-livekit-plugins-google
-livekit-plugins-silero
+httpx
+livekit==1.1.2
+livekit-agents[silero,turn-detector]==1.4.5
+livekit-plugins-deepgram==1.4.5
+livekit-plugins-google==1.4.5
+livekit-plugins-silero==1.4.5
+livekit-plugins-sarvam==1.4.5
+livekit-plugins-elevenlabs==1.4.5
 livekit-plugins-noise-cancellation~=0.2
-livekit-plugins-turn-detector
-audioop-lts
-livekit-plugins-sarvam
+audioop-lts; python_version >= "3.13"
+pandas
+openpyxl
+sqlalchemy>=2.0.0
+psycopg2-binary

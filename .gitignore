@@ -9,3 +9,12 @@ __pycache__
 tests
 venv
 README.md
+certs.sh
+frontend/node_modules
+frontend/build
+
+# AI-agent
+.claude
+.agents
+skills-lock.json
+CLAUDE.md

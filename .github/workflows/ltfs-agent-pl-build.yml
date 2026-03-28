@@ -1,17 +1,18 @@
-name: Build and Push Obfuscated Docker Image
+name: ltfs-agent PL
 
 on:
   push:
     branches:
       - main
+      - dev
+      - stable-callflow
   workflow_dispatch:
-
-env:
-  IMAGE_NAME: voice-agent
 
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    env:
+      IMAGE_NAME: ltfs-agent-pl
 
     steps:
       - name: Checkout repository
@@ -26,7 +27,7 @@ jobs:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_PASSWORD }}
 
-      - name: Build and push Cython-obfuscated Docker image
+      - name: Build and push Cython Docker image
         uses: docker/build-push-action@v5
         with:
           context: .
@@ -34,9 +35,8 @@ jobs:
           push: true
           no-cache: false
           tags: |
-            ${{ secrets.DOCKER_HUB_USERNAME }}/$IMAGE_NAME:latest
-            ${{ secrets.DOCKER_HUB_USERNAME }}/$IMAGE_0o
-            NAME:${{ github.sha }}
+            ${{ secrets.DOCKER_HUB_USERNAME }}/${{ env.IMAGE_NAME }}:latest
+            ${{ secrets.DOCKER_HUB_USERNAME }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           platforms: linux/amd64
@@ -47,6 +47,6 @@ jobs:
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_PASSWORD }}
-          repository: ${{ secrets.DOCKER_HUB_USERNAME }}/$IMAGE_NAME
-          short-description: Obfuscated Cython build for client deployment
+          repository: ${{ secrets.DOCKER_HUB_USERNAME }}/${{ env.IMAGE_NAME }}
+          short-description: Cython build for client deployment
           readme-filepath: ./README.md
