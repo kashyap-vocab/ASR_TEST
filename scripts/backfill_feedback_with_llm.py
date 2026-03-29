@@ -1,10 +1,8 @@
 """
 Backfill customer_feedback rows from conversation transcripts using Gemini.
-
 Usage:
   python scripts/backfill_feedback_with_llm.py
 """
-
 from __future__ import annotations
 
 import json
@@ -125,7 +123,6 @@ Given transcript lines, return STRICT JSON only with this exact schema:
   "field_executive_name": string|null,
   "field_executive_contact": string|null,
   "customer_name": string|null,
-  "confirmed": true|false|null,
   "disposition": "connected"|"not_connected"|null,
   "sub_disposition": string|null,
   "sub_sub_disposition": string|null
@@ -292,7 +289,6 @@ def run_backfill_once() -> dict[str, int]:
             feedback.field_executive_name = _safe_str(inferred.get("field_executive_name"))
             feedback.field_executive_contact = _safe_str(inferred.get("field_executive_contact"))
             feedback.customer_name = _safe_str(inferred.get("customer_name"))
-            feedback.confirmed = _to_bool(inferred.get("confirmed"))
             disposition = _normalize_disposition(inferred.get("disposition"))
             sub_disp = _normalize_sub_disposition(inferred.get("sub_disposition"))
             sub_sub_disp = _normalize_sub_sub_disposition(inferred.get("sub_sub_disposition"))
@@ -305,6 +301,11 @@ def run_backfill_once() -> dict[str, int]:
 
             feedback.disposition = disposition
             feedback.sub_disposition = sub_disp
+            feedback.campaign_name = "PL"
+            if sub_disp == "Call Back":
+                now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+                feedback.callback_date = now_ist.date()
+                feedback.callback_time = now_ist.time().replace(microsecond=0)
             # Use existing `category` column for "Sub-Sub-Disposition".
             feedback.category = sub_sub_disp
             feedback.conversation_json = [

@@ -70,9 +70,7 @@ class CustomerFeedback(Base):
     field_executive_contact = Column(String(20))
 
     # ── Call outcome / disposition ───────────────────────────────────────────
-    stage = Column(String(50))
     customer_name = Column(String(150))
-    confirmed = Column(Boolean)
     category = Column(String(50))
     # disposition: "connected" (customer answered + spoke with agent) or "not_connected"
     disposition = Column(String(100))
@@ -80,9 +78,9 @@ class CustomerFeedback(Base):
     sub_disposition = Column(String(100))
 
     # ── Campaign metadata ────────────────────────────────────────────────────
-    campaign_name = Column(String(100))
-    call_date = Column(Date)
-    call_time = Column(Time)
+    campaign_name = Column(String(100), default="PL")
+    callback_date = Column(Date)
+    callback_time = Column(Time)
 
     # ── Audit timestamps ─────────────────────────────────────────────────────
     started_at = Column(DateTime(timezone=True))

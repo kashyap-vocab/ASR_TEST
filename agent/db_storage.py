@@ -40,13 +40,11 @@ def _default_feedback_session() -> dict:
         # Flushed to the Conversation table at the end of the call (if call_answered).
         "transcript_buffer": [],
         # Survey / feedback fields
-        "stage": "greeting",
         "started_at": datetime.now(timezone.utc),
         "identity_confirmed": None,
         "loan_taken": None,
         "last_month_payment": None,
         "payment": {},
-        "confirmed": None,
         "category": None,
     }
 
@@ -278,9 +276,10 @@ def _persist_feedback_to_db_sync(call_id: str, agreement_no: Optional[str] = Non
             )
 
             # Survey outcome
-            feedback.stage = data.get("stage")
-            feedback.confirmed = data.get("confirmed")
+            feedback.campaign_name = "PL"
             feedback.category = data.get("category")
+            feedback.callback_date = data.get("callback_date")
+            feedback.callback_time = data.get("callback_time")
             feedback.started_at = started_at
             # Persist Smartflow callSid (if captured from participant identity).
             # We keep call_id as the LiveKit room key for relational integrity.
