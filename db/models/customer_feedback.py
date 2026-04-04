@@ -6,6 +6,9 @@ One row per call outcome — stores all structured data collected by the agent
 plus post-call disposition fields filled by the ops team.
 
 Links to CallMetadata (via call_id) and Customer (via agreement_no).
+
+If the table already exists without `remark`, add it with:
+  ALTER TABLE customer_feedback ADD COLUMN remark TEXT;
 """
 from sqlalchemy import (
     Column,
@@ -16,6 +19,7 @@ from sqlalchemy import (
     Time,
     DateTime,
     JSON,
+    Text,
     ForeignKey,
     Index,
 )
@@ -80,6 +84,8 @@ class CustomerFeedback(Base):
     # disposition: "connected" (customer answered + spoke with agent) or "not_connected"
     disposition = Column(String(100))
     sub_disposition = Column(String(100))
+    # Short rationale for sub_disposition (e.g. LLM backfill or manual ops notes)
+    remark = Column(Text)
 
     # ── Campaign metadata ────────────────────────────────────────────────────
     campaign_name = Column(String(100), default="PL")

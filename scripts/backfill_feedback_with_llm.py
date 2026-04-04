@@ -121,6 +121,38 @@ def _apply_callback_fields_ist(
         feedback.callback_time = None
 
 
+def _finalize_remark(
+    inferred: dict[str, Any],
+    disposition: str,
+    sub_disp: str | None,
+    six_fields_complete: bool,
+) -> str | None:
+    """
+    Prefer the model's remark; append a short note when post-processing changes
+    sub_disposition (invalid sub → Mid, or six-field rule → Full Survey).
+    """
+    base = _safe_str(inferred.get("remark"))
+    llm_sub = _normalize_sub_disposition(inferred.get("sub_disposition"))
+
+    if disposition == "connected" and six_fields_complete and sub_disp == "Full Survey Completed":
+        if llm_sub != "Full Survey Completed":
+            extra = (
+                "Validation: all six core survey fields were present; "
+                "sub-disposition set to Full Survey Completed."
+            )
+            return f"{base.rstrip()} {extra}".strip() if base else extra
+
+    if disposition == "connected" and sub_disp == "Call Disconnected (Mid)":
+        if llm_sub is None or llm_sub not in CONNECTED_SUB_DISPOSITIONS:
+            extra = (
+                "Validation: model sub-disposition was not in the allowed list; "
+                "recorded as Call Disconnected (Mid)."
+            )
+            return f"{base.rstrip()} {extra}".strip() if base else extra
+
+    return base
+
+
 def _infer_feedback_from_transcript(client: genai.Client, transcript: str) -> dict[str, Any]:
     ref = datetime.now(ZoneInfo("Asia/Kolkata")).date()
     ref_year = ref.year
@@ -148,7 +180,8 @@ Given transcript lines, return STRICT JSON only with this exact schema:
   "field_executive_contact": string|null,
   "customer_name": string|null,
   "disposition": "connected"|"not_connected"|null,
-  "sub_disposition": string|null
+  "sub_disposition": string|null,
+  "remark": string|null
 }}
 
 Rules:
@@ -180,6 +213,7 @@ Rules:
     "Wrong Number"                             — Person answered but confirmed they are not the intended L&T customer.
     "Scheduled Call Back"                      — Customer requested a call at a specific later time.
 - For "not_connected" calls, set sub_disposition to null.
+- remark: 1–4 short sentences in English explaining why the chosen disposition and sub_disposition match this transcript (cite what was said or what happened). For "not_connected", explain why (e.g. no answer, immediate hangup). For "connected", tie directly to the sub_disposition label (e.g. customer asked to be called later → Scheduled Call Back). Use null only if a remark is impossible; never contradict sub_disposition.
 - Return JSON only, no markdown.
 
 Transcript:
@@ -334,11 +368,15 @@ def run_backfill_once() -> dict[str, int]:
                 inferred.get("payment_mode"),
                 inferred.get("payment_reason"),
             ]
-            if disposition == "connected" and all(v is not None and v != "" for v in _six_fields):
+            six_fields_complete = disposition == "connected" and all(
+                v is not None and v != "" for v in _six_fields
+            )
+            if six_fields_complete:
                 sub_disp = "Full Survey Completed"
 
             feedback.disposition = disposition
             feedback.sub_disposition = sub_disp
+            feedback.remark = _finalize_remark(inferred, disposition, sub_disp, six_fields_complete)
             feedback.campaign_name = "PL"
             _apply_callback_fields_ist(feedback, sub_disp)
             feedback.conversation_json = [
