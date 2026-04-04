@@ -96,6 +96,31 @@ def _safe_str(value: Any) -> str | None:
     return text or None
 
 
+def _apply_callback_fields_ist(
+    feedback: CustomerFeedback, sub_disposition: str | None
+) -> None:
+    """
+    Match live `survey_agent.store_callback_requested`: when the outcome is a
+    scheduled callback, persist callback_date and callback_time as the current
+    Asia/Kolkata instant (the moment the callback request is recorded), not a
+    slot parsed from the transcript.
+
+    Backfill uses “now” at classification time because the transcript does not
+    carry a reliable separate event timestamp for when the customer asked to be
+    called back.
+
+    If sub_disposition is not 'Scheduled Call Back', clear both fields so a
+    prior backfill or other source cannot leave stale callback metadata.
+    """
+    if sub_disposition == "Scheduled Call Back":
+        now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+        feedback.callback_date = now_ist.date()
+        feedback.callback_time = now_ist.time().replace(microsecond=0)
+    else:
+        feedback.callback_date = None
+        feedback.callback_time = None
+
+
 def _infer_feedback_from_transcript(client: genai.Client, transcript: str) -> dict[str, Any]:
     ref = datetime.now(ZoneInfo("Asia/Kolkata")).date()
     ref_year = ref.year
@@ -315,10 +340,7 @@ def run_backfill_once() -> dict[str, int]:
             feedback.disposition = disposition
             feedback.sub_disposition = sub_disp
             feedback.campaign_name = "PL"
-            if sub_disp == "Scheduled Call Back":
-                now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
-                feedback.callback_date = now_ist.date()
-                feedback.callback_time = now_ist.time().replace(microsecond=0)
+            _apply_callback_fields_ist(feedback, sub_disp)
             feedback.conversation_json = [
                 {"role": "user", "text": t.customer_transcript}
                 if t.customer_transcript
