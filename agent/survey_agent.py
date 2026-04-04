@@ -350,7 +350,7 @@ Do NOT guess a callback date/time from conversation text; store_callback_request
 
         session = feedback_sessions.setdefault(self._call_id, _default_feedback_session())
         session["confirmed"] = confirmed
-        session["category"] = "COMPLETE_SURVEY"
+        session["sub_disposition"] = "Full Survey Completed"
         # Survey completion definitively means the customer was reached and engaged.
         # Set disposition="connected" so the finally block in web_rtc_server persists
         # the CustomerFeedback row even if store_identity_confirmed was never called.

@@ -26,18 +26,23 @@ from db.database import SessionLocal
 from db.models import Conversation, CustomerFeedback
 
 CONNECTED_SUB_DISPOSITIONS = {
-    "Complete Call",
-    "Incomplete Call",
-    "Technical Issue",
+    "Full Survey Completed",
+    "Call Disconnected",
+    "Customer Refusal",
+    "Language Barrier",
+    "Call Disconnected (Customer Unresponsive)",
+    "Call Disconnected (Mid)",
+    "No response from Customer",
+    "BOT Silence/No Audio",
+    "BOT Not Responding",
+    "Speech Recognition Error",
+    "Latency/Delay/Interruption",
     "Wrong Number",
-    "Call Back",
+    "Scheduled Call Back",
 }
 
-NOT_CONNECTED_SUB_DISPOSITIONS = {
-    "Network Issue",
-    "No Response",
-    "Invalid Number",
-}
+# Not-connected maps to a single value: missedcall (no sub-disposition needed)
+NOT_CONNECTED_SUB_DISPOSITIONS: set[str] = set()
 
 
 def _normalize_disposition(value: Any) -> str:
@@ -58,12 +63,6 @@ def _normalize_sub_disposition(value: Any) -> str | None:
     # Preserve your naming format from sheet.
     return text
 
-
-def _normalize_sub_sub_disposition(value: Any) -> str | None:
-    if not value:
-        return None
-    text = str(value).strip()
-    return text or None
 
 
 def _to_bool(value: Any) -> bool | None:
@@ -124,8 +123,7 @@ Given transcript lines, return STRICT JSON only with this exact schema:
   "field_executive_contact": string|null,
   "customer_name": string|null,
   "disposition": "connected"|"not_connected"|null,
-  "sub_disposition": string|null,
-  "sub_sub_disposition": string|null
+  "sub_disposition": string|null
 }}
 
 Rules:
@@ -134,26 +132,29 @@ Rules:
 - When the transcript implies a date but does not name a year, use {ref_year}. When it implies "last month" with only a day, use month/year of **{last_month_label}**. Do not default payment_date to 2024 (or any stale year) unless the transcript explicitly states that year.
 - last_month_payment must be boolean or null.
 - payment_date must be YYYY-MM-DD or null.
-- Classify call using this exact taxonomy:
-  Connected:
-    - Sub-Disposition: Complete Call
-      - Sub-Sub-Disposition: Full Survey Completed | Partial Questions Answered
-    - Sub-Disposition: Incomplete Call
-      - Sub-Sub-Disposition: Customer Refusal | Language Barrier | Call Disconnected (Mid)
-    - Sub-Disposition: Technical Issue
-      - Sub-Sub-Disposition: BOT Silence/No Audio | Speech Recognition Error | Latency/Delay
-    - Sub-Disposition: Wrong Number
-      - Sub-Sub-Disposition: Not the Customer
-    - Sub-Disposition: Call Back
-      - Sub-Sub-Disposition: Scheduled Call Back
-  Not Connect:
-    - Sub-Disposition: Network Issue
-      - Sub-Sub-Disposition: Busy/Congested | Not Reachable
-    - Sub-Disposition: No Response
-      - Sub-Sub-Disposition: Ringing (No Response) | Call Disconnected (Pre)
-    - Sub-Disposition: Invalid Number
-      - Sub-Sub-Disposition: Invalid Number
-- If meaningful conversation occurred, disposition should be "connected"; otherwise "not_connected".
+- disposition: "connected" if the customer answered and any conversation occurred; "not_connected" if the call was never answered (missed call / no pickup).
+- For "connected" calls, set sub_disposition to EXACTLY one of these values:
+    "Full Survey Completed"                   — MANDATORY when the customer answered ALL 6 of these questions:
+                                                  1. Did you take a loan from L&T Finance? (loan_taken is not null)
+                                                  2. Did you make a payment last month? (last_month_payment is not null)
+                                                  3. On which date did you make the payment? (payment_date is not null)
+                                                  4. How much was the payment amount? (payment_amount is not null)
+                                                  5. What was the mode of payment? (payment_mode is not null)
+                                                  6. What was the reason for the payment? (payment_reason is not null)
+                                                If ALL 6 fields above are present and answered, you MUST use "Full Survey Completed". No exceptions.
+    "Call Disconnected"                        — Call disconnected at opening before any questions were answered, or went to voicemail.
+    "Customer Refusal"                         — Customer connected but refused to participate in the survey.
+    "Language Barrier"                         — Customer speaks a language not supported by the BOT.
+    "Call Disconnected (Customer Unresponsive)" — Customer stopped responding after partially answering.
+    "Call Disconnected (Mid)"                  — Disconnected during conversation after some questions were answered.
+    "No response from Customer"                — After opening, customer did not respond even once.
+    "BOT Silence/No Audio"                     — Customer could not hear the BOT during the conversation.
+    "BOT Not Responding"                       — BOT did not respond from the beginning.
+    "Speech Recognition Error"                 — BOT failed to understand customer input multiple times.
+    "Latency/Delay/Interruption"               — Long pauses or interruptions caused customer to hang up.
+    "Wrong Number"                             — Person answered but confirmed they are not the intended L&T customer.
+    "Scheduled Call Back"                      — Customer requested a call at a specific later time.
+- For "not_connected" calls, set sub_disposition to null.
 - Return JSON only, no markdown.
 
 Transcript:
@@ -291,23 +292,33 @@ def run_backfill_once() -> dict[str, int]:
             feedback.customer_name = _safe_str(inferred.get("customer_name"))
             disposition = _normalize_disposition(inferred.get("disposition"))
             sub_disp = _normalize_sub_disposition(inferred.get("sub_disposition"))
-            sub_sub_disp = _normalize_sub_sub_disposition(inferred.get("sub_sub_disposition"))
 
-            # Guardrails: ensure sub-disposition aligns with top-level disposition.
+            # Guardrail: connected calls must have a valid sub-disposition.
             if disposition == "connected" and sub_disp not in CONNECTED_SUB_DISPOSITIONS:
-                sub_disp = "Incomplete Call"
-            if disposition == "not_connected" and sub_disp not in NOT_CONNECTED_SUB_DISPOSITIONS:
-                sub_disp = "No Response"
+                sub_disp = "Call Disconnected (Mid)"
+            # Not-connected calls have no sub-disposition.
+            if disposition == "not_connected":
+                sub_disp = None
+
+            # Hard rule: if all 6 core survey fields are present, force "Full Survey Completed"
+            _six_fields = [
+                inferred.get("loan_taken"),
+                inferred.get("last_month_payment"),
+                inferred.get("payment_date"),
+                inferred.get("payment_amount"),
+                inferred.get("payment_mode"),
+                inferred.get("payment_reason"),
+            ]
+            if disposition == "connected" and all(v is not None and v != "" for v in _six_fields):
+                sub_disp = "Full Survey Completed"
 
             feedback.disposition = disposition
             feedback.sub_disposition = sub_disp
             feedback.campaign_name = "PL"
-            if sub_disp == "Call Back":
+            if sub_disp == "Scheduled Call Back":
                 now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
                 feedback.callback_date = now_ist.date()
                 feedback.callback_time = now_ist.time().replace(microsecond=0)
-            # Use existing `category` column for "Sub-Sub-Disposition".
-            feedback.category = sub_sub_disp
             feedback.conversation_json = [
                 {"role": "user", "text": t.customer_transcript}
                 if t.customer_transcript

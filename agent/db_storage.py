@@ -13,6 +13,7 @@ import asyncio
 import logging
 from datetime import date, datetime, timezone
 from typing import Any, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 from db.database import SessionLocal
 from db.models import CallMetadata, Conversation, CustomerFeedback
@@ -40,12 +41,11 @@ def _default_feedback_session() -> dict:
         # Flushed to the Conversation table at the end of the call (if call_answered).
         "transcript_buffer": [],
         # Survey / feedback fields
-        "started_at": datetime.now(timezone.utc),
+        "started_at": datetime.now(ZoneInfo("Asia/Kolkata")),
         "identity_confirmed": None,
         "loan_taken": None,
         "last_month_payment": None,
         "payment": {},
-        "category": None,
     }
 
 
@@ -187,7 +187,7 @@ def _persist_feedback_to_db_sync(call_id: str, agreement_no: Optional[str] = Non
     # call_answered but no identity → incomplete  (customer picked up, hung up early)
     # never answered                → missedcall
     if disposition == "connected":
-        final_status = "completed" if data.get("category") == "COMPLETE_SURVEY" else "incomplete"
+        final_status = "completed" if data.get("sub_disposition") == "Full Survey Completed" else "incomplete"
     elif call_answered:
         final_status = "incomplete"   # Picked up, heard greeting, but no survey data
     else:
@@ -199,9 +199,9 @@ def _persist_feedback_to_db_sync(call_id: str, agreement_no: Optional[str] = Non
             call = db.query(CallMetadata).get(call_id)
             if call:
                 call.call_status = final_status
-                call.updated_at = datetime.now(timezone.utc)
+                call.updated_at = datetime.now(ZoneInfo("Asia/Kolkata"))
                 if started_at:
-                    elapsed = (datetime.now(timezone.utc) - started_at).seconds
+                    elapsed = (datetime.now(ZoneInfo("Asia/Kolkata")) - started_at).seconds
                     call.call_duration = elapsed
                 db.commit()
         except Exception as e:
@@ -277,14 +277,11 @@ def _persist_feedback_to_db_sync(call_id: str, agreement_no: Optional[str] = Non
 
             # Survey outcome
             feedback.campaign_name = "PL"
-            feedback.category = data.get("category")
             feedback.callback_date = data.get("callback_date")
             feedback.callback_time = data.get("callback_time")
             feedback.started_at = started_at
-            # Persist Smartflow callSid (if captured from participant identity).
-            # We keep call_id as the LiveKit room key for relational integrity.
             feedback.conversation_id = data.get("smartflow_call_id")
-            feedback.call_timestamp = datetime.now(timezone.utc)
+            feedback.call_timestamp = datetime.now(ZoneInfo("Asia/Kolkata"))
 
             db.commit()
             logger.info(f"Feedback persisted for {call_id} (agreement={ano})")
@@ -307,7 +304,7 @@ def _update_call_status_sync(call_id: str, status: str) -> None:
             call = db.query(CallMetadata).get(call_id)
             if call:
                 call.call_status = status
-                call.updated_at = datetime.now(timezone.utc)
+                call.updated_at = datetime.now(ZoneInfo("Asia/Kolkata"))
                 db.commit()
         except Exception as e:
             logger.error(f"Status update failed for {call_id}: {e}")

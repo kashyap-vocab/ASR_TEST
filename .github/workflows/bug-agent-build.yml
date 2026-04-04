@@ -3,7 +3,7 @@ name: bug/* agent build
 on:
   push:
     branches:
-      - bug/**
+      - bug/callback
   workflow_dispatch:
 
 jobs:
