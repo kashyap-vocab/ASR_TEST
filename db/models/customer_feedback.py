@@ -6,6 +6,9 @@ One row per call outcome — stores all structured data collected by the agent
 plus post-call disposition fields filled by the ops team.
 
 Links to CallMetadata (via call_id) and Customer (via agreement_no).
+
+If the table already exists without `remark`, add it with:
+  ALTER TABLE customer_feedback ADD COLUMN remark TEXT;
 """
 from sqlalchemy import (
     Column,
@@ -16,13 +19,20 @@ from sqlalchemy import (
     Time,
     DateTime,
     JSON,
+    Text,
     ForeignKey,
     Index,
 )
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from db.database import Base
+
+
+def _now_ist():
+    return datetime.now(ZoneInfo("Asia/Kolkata"))
 
 
 class CustomerFeedback(Base):
@@ -70,34 +80,32 @@ class CustomerFeedback(Base):
     field_executive_contact = Column(String(20))
 
     # ── Call outcome / disposition ───────────────────────────────────────────
-    stage = Column(String(50))
     customer_name = Column(String(150))
-    confirmed = Column(Boolean)
-    category = Column(String(50))
     # disposition: "connected" (customer answered + spoke with agent) or "not_connected"
     disposition = Column(String(100))
-    # sub_disposition: reserved for future use (NULL for now)
     sub_disposition = Column(String(100))
+    # Short rationale for sub_disposition (e.g. LLM backfill or manual ops notes)
+    remark = Column(Text)
 
     # ── Campaign metadata ────────────────────────────────────────────────────
-    campaign_name = Column(String(100))
-    call_date = Column(Date)
-    call_time = Column(Time)
+    campaign_name = Column(String(100), default="PL")
+    callback_date = Column(Date)
+    callback_time = Column(Time)
 
-    # ── Audit timestamps ─────────────────────────────────────────────────────
+    # ── Audit timestamps (all in IST) ────────────────────────────────────────
     started_at = Column(DateTime(timezone=True))
     created_at = Column(
         DateTime(timezone=True),
-        server_default=func.now(),
+        default=_now_ist,
         nullable=False,
     )
+    call_timestamp = Column(DateTime(timezone=True))
 
     # ── Full conversation transcript (JSON blob) ──────────────────────────────
     conversation_json = Column(JSON)
 
     # ── Cross-reference ──────────────────────────────────────────────────────
     conversation_id = Column(String(64))
-    call_timestamp = Column(DateTime(timezone=True))
 
     # Relationships
     call_record = relationship("CallMetadata", back_populates="feedbacks")

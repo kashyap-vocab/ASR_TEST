@@ -3,7 +3,7 @@ name: bug/* smartflo build
 on:
   push:
     branches:
-      - bug/**
+      - bug/callback
     paths:
       - 'smart-flo/**'
       - 'smartflo.Dockerfile'

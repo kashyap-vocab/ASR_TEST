@@ -151,7 +151,7 @@ async def upload_excel(file: UploadFile = File(...), db: Session = Depends(get_d
 
 
 @router.get("/customers", response_model=List[CustomerResponse])
-async def list_customers(skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
+async def list_customers(skip: int = 0, limit: int = 500, db: Session = Depends(get_db)):
     """Return customers joined with their latest call_status from CallMetadata."""
     customers = (
         db.query(Customer)
