@@ -25,33 +25,44 @@ if str(PROJECT_ROOT) not in sys.path:
 from db.database import SessionLocal
 from db.models import Conversation, CustomerFeedback
 
-CONNECTED_SUB_DISPOSITIONS = {
-    "Full Survey Completed",
-    "Call Disconnected",
-    "Customer Refusal",
-    "Language Barrier",
-    "Call Disconnected (Customer Unresponsive)",
-    "Call Disconnected (Mid)",
-    "No response from Customer",
-    "BOT Silence/No Audio",
-    "BOT Not Responding",
-    "Speech Recognition Error",
-    "Latency/Delay/Interruption",
-    "Wrong Number",
-    "Scheduled Call Back",
+ALLOWED_DISPOSITION_TREE: dict[str, dict[str, set[str]]] = {
+    "Connect": {
+        "Complete Call": {"Full Survey Completed"},
+        "Incomplete Call": {
+            "Customer Refusal",
+            "Language Barrier",
+            "Loan not taken",
+            "Speech Recognition Error",
+        },
+        "Call Disconnected": {
+            "While Call Opening",
+            "During Conversation",
+            "No response from Customer",
+        },
+        "Technical Issue": {
+            "BOT Silence/No Audio",
+            "BOT Not Responding",
+            "Latency/Delay",
+        },
+    },
+    "Wrong Number": {
+        "Not the Customer": {"Not the Customer"},
+    },
+    "Call Back": {
+        "Scheduled Call Back": {"Scheduled Call Back"},
+    },
 }
-
-# Not-connected maps to a single value: missedcall (no sub-disposition needed)
-NOT_CONNECTED_SUB_DISPOSITIONS: set[str] = set()
 
 
 def _normalize_disposition(value: Any) -> str:
-    text = (str(value or "").strip().lower()).replace("-", "_").replace(" ", "_")
-    if text in {"connected", "connect"}:
-        return "connected"
-    if text in {"not_connect", "not_connected", "notconnect", "notconnected"}:
-        return "not_connected"
-    return "connected"
+    text = str(value or "").strip().lower()
+    if text in {"connect", "connected"}:
+        return "Connect"
+    if text in {"wrong number", "wrong_number"}:
+        return "Wrong Number"
+    if text in {"call back", "callback", "scheduled call back"}:
+        return "Call Back"
+    return "Connect"
 
 
 def _normalize_sub_disposition(value: Any) -> str | None:
@@ -62,6 +73,40 @@ def _normalize_sub_disposition(value: Any) -> str | None:
         return None
     # Preserve your naming format from sheet.
     return text
+
+
+def _normalize_sub_sub_disposition(value: Any) -> str | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _normalize_taxonomy(
+    disposition: str,
+    sub_disposition: str | None,
+    sub_sub_disposition: str | None,
+) -> tuple[str, str, str, bool]:
+    """Return a valid taxonomy tuple + whether normalization changed values."""
+    original = (disposition, sub_disposition, sub_sub_disposition)
+
+    if disposition == "Call Back":
+        normalized = ("Call Back", "Scheduled Call Back", "Scheduled Call Back")
+    elif disposition == "Wrong Number":
+        normalized = ("Wrong Number", "Not the Customer", "Not the Customer")
+    else:
+        # Default/fallback tree for Connect
+        disposition = "Connect"
+        if sub_disposition in ALLOWED_DISPOSITION_TREE["Connect"]:
+            allowed_sub_subs = ALLOWED_DISPOSITION_TREE["Connect"][sub_disposition]
+            if sub_sub_disposition in allowed_sub_subs:
+                normalized = (disposition, sub_disposition, sub_sub_disposition)
+            else:
+                normalized = (disposition, "Call Disconnected", "During Conversation")
+        else:
+            normalized = (disposition, "Call Disconnected", "During Conversation")
+
+    return normalized[0], normalized[1], normalized[2], normalized != original
 
 
 
@@ -97,7 +142,7 @@ def _safe_str(value: Any) -> str | None:
 
 
 def _apply_callback_fields_ist(
-    feedback: CustomerFeedback, sub_disposition: str | None
+    feedback: CustomerFeedback, disposition: str, sub_disposition: str | None
 ) -> None:
     """
     Match live `survey_agent.store_callback_requested`: when the outcome is a
@@ -112,7 +157,7 @@ def _apply_callback_fields_ist(
     If sub_disposition is not 'Scheduled Call Back', clear both fields so a
     prior backfill or other source cannot leave stale callback metadata.
     """
-    if sub_disposition == "Scheduled Call Back":
+    if disposition == "Call Back" and sub_disposition == "Scheduled Call Back":
         now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
         feedback.callback_date = now_ist.date()
         feedback.callback_time = now_ist.time().replace(microsecond=0)
@@ -124,31 +169,27 @@ def _apply_callback_fields_ist(
 def _finalize_remark(
     inferred: dict[str, Any],
     disposition: str,
-    sub_disp: str | None,
+    sub_disp: str,
+    sub_sub_disp: str,
     six_fields_complete: bool,
+    normalized_by_validator: bool,
 ) -> str | None:
     """
-    Prefer the model's remark; append a short note when post-processing changes
-    sub_disposition (invalid sub → Mid, or six-field rule → Full Survey).
+    Prefer model remark; append a short note when validator overrides taxonomy.
     """
     base = _safe_str(inferred.get("remark"))
-    llm_sub = _normalize_sub_disposition(inferred.get("sub_disposition"))
-
-    if disposition == "connected" and six_fields_complete and sub_disp == "Full Survey Completed":
-        if llm_sub != "Full Survey Completed":
-            extra = (
-                "Validation: all six core survey fields were present; "
-                "sub-disposition set to Full Survey Completed."
-            )
+    if six_fields_complete and sub_sub_disp == "Full Survey Completed":
+        llm_sub_sub = _normalize_sub_sub_disposition(inferred.get("sub_sub_disposition"))
+        if llm_sub_sub != "Full Survey Completed":
+            extra = "Validation: all six core survey fields were present; taxonomy forced to Connect > Complete Call > Full Survey Completed."
             return f"{base.rstrip()} {extra}".strip() if base else extra
 
-    if disposition == "connected" and sub_disp == "Call Disconnected (Mid)":
-        if llm_sub is None or llm_sub not in CONNECTED_SUB_DISPOSITIONS:
-            extra = (
-                "Validation: model sub-disposition was not in the allowed list; "
-                "recorded as Call Disconnected (Mid)."
-            )
-            return f"{base.rstrip()} {extra}".strip() if base else extra
+    if normalized_by_validator:
+        extra = (
+            f"Validation: taxonomy normalized to {disposition} > {sub_disp} > {sub_sub_disp} "
+            "to match allowed disposition hierarchy."
+        )
+        return f"{base.rstrip()} {extra}".strip() if base else extra
 
     return base
 
@@ -179,8 +220,9 @@ Given transcript lines, return STRICT JSON only with this exact schema:
   "field_executive_name": string|null,
   "field_executive_contact": string|null,
   "customer_name": string|null,
-  "disposition": "connected"|"not_connected"|null,
+  "disposition": "Connect"|"Wrong Number"|"Call Back"|null,
   "sub_disposition": string|null,
+  "sub_sub_disposition": string|null,
   "remark": string|null
 }}
 
@@ -190,30 +232,27 @@ Rules:
 - When the transcript implies a date but does not name a year, use {ref_year}. When it implies "last month" with only a day, use month/year of **{last_month_label}**. Do not default payment_date to 2024 (or any stale year) unless the transcript explicitly states that year.
 - last_month_payment must be boolean or null.
 - payment_date must be YYYY-MM-DD or null.
-- disposition: "connected" if the customer answered and any conversation occurred; "not_connected" if the call was never answered (missed call / no pickup).
-- For "connected" calls, set sub_disposition to EXACTLY one of these values:
-    "Full Survey Completed"                   — MANDATORY when the customer answered ALL 6 of these questions:
-                                                  1. Did you take a loan from L&T Finance? (loan_taken is not null)
-                                                  2. Did you make a payment last month? (last_month_payment is not null)
-                                                  3. On which date did you make the payment? (payment_date is not null)
-                                                  4. How much was the payment amount? (payment_amount is not null)
-                                                  5. What was the mode of payment? (payment_mode is not null)
-                                                  6. What was the reason for the payment? (payment_reason is not null)
-                                                If ALL 6 fields above are present and answered, you MUST use "Full Survey Completed". No exceptions.
-    "Call Disconnected"                        — Call disconnected at opening before any questions were answered, or went to voicemail.
-    "Customer Refusal"                         — Customer connected but refused to participate in the survey.
-    "Language Barrier"                         — Customer speaks a language not supported by the BOT.
-    "Call Disconnected (Customer Unresponsive)" — Customer stopped responding after partially answering.
-    "Call Disconnected (Mid)"                  — Disconnected during conversation after some questions were answered.
-    "No response from Customer"                — After opening, customer did not respond even once.
-    "BOT Silence/No Audio"                     — Customer could not hear the BOT during the conversation.
-    "BOT Not Responding"                       — BOT did not respond from the beginning.
-    "Speech Recognition Error"                 — BOT failed to understand customer input multiple times.
-    "Latency/Delay/Interruption"               — Long pauses or interruptions caused customer to hang up.
-    "Wrong Number"                             — Person answered but confirmed they are not the intended L&T customer.
-    "Scheduled Call Back"                      — Customer requested a call at a specific later time.
-- For "not_connected" calls, set sub_disposition to null.
-- remark: 1–4 short sentences in English explaining why the chosen disposition and sub_disposition match this transcript (cite what was said or what happened). For "not_connected", explain why (e.g. no answer, immediate hangup). For "connected", tie directly to the sub_disposition label (e.g. customer asked to be called later → Scheduled Call Back). Use null only if a remark is impossible; never contradict sub_disposition.
+- You must classify using this strict hierarchy:
+  1) disposition
+  2) sub_disposition
+  3) sub_sub_disposition
+- Allowed hierarchy values:
+  - Connect > Complete Call > Full Survey Completed
+  - Connect > Incomplete Call > Customer Refusal
+  - Connect > Incomplete Call > Language Barrier
+  - Connect > Incomplete Call > Loan not taken
+  - Connect > Incomplete Call > Speech Recognition Error
+  - Connect > Call Disconnected > While Call Opening
+  - Connect > Call Disconnected > During Conversation
+  - Connect > Call Disconnected > No response from Customer
+  - Connect > Technical Issue > BOT Silence/No Audio
+  - Connect > Technical Issue > BOT Not Responding
+  - Connect > Technical Issue > Latency/Delay
+  - Wrong Number > Not the Customer > Not the Customer
+  - Call Back > Scheduled Call Back > Scheduled Call Back
+- Full Survey Completed is MANDATORY when all six core fields are present:
+  loan_taken, last_month_payment, payment_date, payment_amount, payment_mode, payment_reason.
+- remark: 1–4 short English sentences explaining why the chosen hierarchy matches the transcript. Use null only if impossible.
 - Return JSON only, no markdown.
 
 Transcript:
@@ -351,15 +390,10 @@ def run_backfill_once() -> dict[str, int]:
             feedback.customer_name = _safe_str(inferred.get("customer_name"))
             disposition = _normalize_disposition(inferred.get("disposition"))
             sub_disp = _normalize_sub_disposition(inferred.get("sub_disposition"))
+            sub_sub_disp = _normalize_sub_sub_disposition(inferred.get("sub_sub_disposition"))
 
-            # Guardrail: connected calls must have a valid sub-disposition.
-            if disposition == "connected" and sub_disp not in CONNECTED_SUB_DISPOSITIONS:
-                sub_disp = "Call Disconnected (Mid)"
-            # Not-connected calls have no sub-disposition.
-            if disposition == "not_connected":
-                sub_disp = None
-
-            # Hard rule: if all 6 core survey fields are present, force "Full Survey Completed"
+            # Hard rule: if all 6 core survey fields are present, force
+            # Connect > Complete Call > Full Survey Completed.
             _six_fields = [
                 inferred.get("loan_taken"),
                 inferred.get("last_month_payment"),
@@ -368,17 +402,33 @@ def run_backfill_once() -> dict[str, int]:
                 inferred.get("payment_mode"),
                 inferred.get("payment_reason"),
             ]
-            six_fields_complete = disposition == "connected" and all(
+            six_fields_complete = all(
                 v is not None and v != "" for v in _six_fields
             )
             if six_fields_complete:
-                sub_disp = "Full Survey Completed"
+                disposition = "Connect"
+                sub_disp = "Complete Call"
+                sub_sub_disp = "Full Survey Completed"
+
+            disposition, sub_disp, sub_sub_disp, normalized_by_validator = _normalize_taxonomy(
+                disposition,
+                sub_disp,
+                sub_sub_disp,
+            )
 
             feedback.disposition = disposition
             feedback.sub_disposition = sub_disp
-            feedback.remark = _finalize_remark(inferred, disposition, sub_disp, six_fields_complete)
+            feedback.sub_sub_disposition = sub_sub_disp
+            feedback.remark = _finalize_remark(
+                inferred,
+                disposition,
+                sub_disp,
+                sub_sub_disp,
+                six_fields_complete,
+                normalized_by_validator,
+            )
             feedback.campaign_name = "PL"
-            _apply_callback_fields_ist(feedback, sub_disp)
+            _apply_callback_fields_ist(feedback, disposition, sub_disp)
             feedback.conversation_json = [
                 {"role": "user", "text": t.customer_transcript}
                 if t.customer_transcript
