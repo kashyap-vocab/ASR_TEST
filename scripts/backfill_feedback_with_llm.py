@@ -221,7 +221,7 @@ Transcript:
 """.strip()
 
     resp = client.models.generate_content(
-        model="gemini-2.5-flash-lite",
+        model="gemini-2.5-flash",
         contents=prompt,
     )
     raw = (resp.text or "").strip()
