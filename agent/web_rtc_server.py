@@ -66,7 +66,7 @@ def prewarm(proc: agents.JobProcess):
     proc.userdata["vad"] = silero.VAD.load()
     proc.userdata["stt"] = deepgram.STT(model="nova-3", language="hi")
     proc.userdata["llm"] = google.LLM(
-        model="gemini-2.0-flash",
+        model="gemini-2.5-flash-lite",
         temperature=0.1,
         thinking_config=types.ThinkingConfig(include_thoughts=False),
     )
