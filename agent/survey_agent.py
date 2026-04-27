@@ -232,7 +232,7 @@ Do NOT guess a callback date/time from conversation text; store_callback_request
         # When the customer confirms their identity, mark the call as connected.
         # This triggers transcript + feedback persistence at the end of the call.
         if status.upper() == "YES":
-            self._store("disposition", "connected")
+            self._store("call_connectivity", "connected")
         return f"Stored identity_confirmed={status}. Proceed to next question."
 
     @function_tool()
@@ -350,13 +350,15 @@ Do NOT guess a callback date/time from conversation text; store_callback_request
 
         session = feedback_sessions.setdefault(self._call_id, _default_feedback_session())
         session["confirmed"] = confirmed
-        session["sub_disposition"] = "Full Survey Completed"
+        session["disposition"] = "Connect"
+        session["sub_disposition"] = "Complete Call"
+        session["sub_sub_disposition"] = "Full Survey Completed"
         # Survey completion definitively means the customer was reached and engaged.
-        # Set disposition="connected" so the finally block in web_rtc_server persists
+        # Mark connectivity as "connected" so the finally block in web_rtc_server persists
         # the CustomerFeedback row even if store_identity_confirmed was never called.
         # (The async task approach was buggy: the finally block pops feedback_sessions
         #  before the scheduled task ever runs.)
-        session["disposition"] = "connected"
+        session["call_connectivity"] = "connected"
 
         print(f"🔍 [DEBUG] Feedback session after complete_survey: {session}")
         return f"Survey completed, confirmed={confirmed}. Now call end_call() to end the call."
@@ -372,6 +374,10 @@ Do NOT guess a callback date/time from conversation text; store_callback_request
             return "No callback captured."
 
         now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+        self._store("disposition", "Call Back")
+        self._store("sub_disposition", "Scheduled Call Back")
+        self._store("sub_sub_disposition", "Scheduled Call Back")
+        self._store("call_connectivity", "connected")
         self._store("callback_date", now_ist.date())
         self._store("callback_time", now_ist.time().replace(microsecond=0))
         return (

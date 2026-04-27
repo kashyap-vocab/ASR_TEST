@@ -1,5 +1,5 @@
-// Matches the ORM table names and call statuses defined in the backend
-const DISPOSITIONS = ['All', 'completed', 'failed', 'timeout', 'calling', 'active'];
+// Matches customer_feedback disposition values defined in backend taxonomy
+const DISPOSITIONS = ['All', 'Connect', 'Wrong Number', 'Call Back'];
 const TABLE_NAMES = [
   { label: 'Customer Master', value: 'customer' },
   { label: 'Call History', value: 'call_metadata' },

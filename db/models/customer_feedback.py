@@ -81,9 +81,12 @@ class CustomerFeedback(Base):
 
     # ── Call outcome / disposition ───────────────────────────────────────────
     customer_name = Column(String(150))
-    # disposition: "connected" (customer answered + spoke with agent) or "not_connected"
+    # Disposition hierarchy:
+    # disposition -> sub_disposition -> sub_sub_disposition
+    # Example: Connect -> Complete Call -> Full Survey Completed
     disposition = Column(String(100))
     sub_disposition = Column(String(100))
+    sub_sub_disposition = Column(String(100))
     # Short rationale for sub_disposition (e.g. LLM backfill or manual ops notes)
     remark = Column(Text)
 

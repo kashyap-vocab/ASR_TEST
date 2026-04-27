@@ -3,10 +3,10 @@ Database storage helpers for the agent.
 
 Session-based call state management:
   - feedback_sessions holds all in-memory state per call (transcript buffer,
-    survey data, timing, disposition).
-  - On call disconnect the session is flushed according to disposition:
-      connected     → write transcript to Conversation + write CustomerFeedback
-      not_connected → skip both (only call_metadata is finalized)
+    survey data, timing, taxonomy disposition).
+  - On call disconnect the session is flushed according to whether call was answered:
+      answered      → write transcript to Conversation + write CustomerFeedback
+      never answered → skip both (only call_metadata is finalized)
   - call_metadata is ALWAYS updated regardless of outcome.
 """
 import asyncio
@@ -32,8 +32,9 @@ def _default_feedback_session() -> dict:
         "agreement_no": None,
         "customer_phone": None,
         "customer_name": None,
-        # Disposition: "connected" (identity confirmed YES) | "not_connected"
-        "disposition": "not_connected",
+        # Internal connectivity marker used for call_status finalization:
+        # connected (identity confirmed YES) | not_connected
+        "call_connectivity": "not_connected",
         # True once participant_connected fires — customer physically answered the phone.
         # Used to distinguish "answered but hung up early" from "never answered".
         "call_answered": False,
@@ -175,7 +176,7 @@ def _persist_feedback_to_db_sync(call_id: str, agreement_no: Optional[str] = Non
     if not data:
         return
 
-    disposition = data.get("disposition", "not_connected")
+    call_connectivity = data.get("call_connectivity", "not_connected")
     call_answered = data.get("call_answered", False)
     ano = agreement_no or data.get("agreement_no")
     customer_phone = data.get("customer_phone")
@@ -186,8 +187,8 @@ def _persist_feedback_to_db_sync(call_id: str, agreement_no: Optional[str] = Non
     # connected + survey not done   → incomplete
     # call_answered but no identity → incomplete  (customer picked up, hung up early)
     # never answered                → missedcall
-    if disposition == "connected":
-        final_status = "completed" if data.get("sub_disposition") == "Full Survey Completed" else "incomplete"
+    if call_connectivity == "connected":
+        final_status = "completed" if data.get("sub_sub_disposition") == "Full Survey Completed" else "incomplete"
     elif call_answered:
         final_status = "incomplete"   # Picked up, heard greeting, but no survey data
     else:
@@ -245,10 +246,14 @@ def _persist_feedback_to_db_sync(call_id: str, agreement_no: Optional[str] = Non
             feedback.agreement_no = ano
             feedback.customer_phone = customer_phone
             feedback.customer_name = data.get("customer_name")
-            feedback.disposition = "connected" if disposition == "connected" else "not_connected"
-            # Keep sub_disposition if already set by backfill; otherwise allow session value.
-            if data.get("sub_disposition"):
-                feedback.sub_disposition = data.get("sub_disposition")
+            # Final taxonomy:
+            # disposition -> sub_disposition -> sub_sub_disposition
+            # Default mapping for unclassified answered calls.
+            feedback.disposition = data.get("disposition") or "Connect"
+            feedback.sub_disposition = data.get("sub_disposition") or "Call Disconnected"
+            feedback.sub_sub_disposition = data.get("sub_sub_disposition") or (
+                "During Conversation" if call_answered else "While Call Opening"
+            )
 
             # Identity & loan
             identity_val = str(data.get("identity_confirmed") or "").upper()
