@@ -398,7 +398,7 @@ async def _transliterate_name(name: str) -> str:
         client = genai.Client()
         resp = await asyncio.wait_for(
             client.aio.models.generate_content(
-                model="gemini-2.0-flash",
+                model="gemini-2.5-flash",
                 contents=(
                     "Convert this Indian name from English to Hindi Devanagari script. "
                     f"Reply with ONLY the Devanagari name: {name}"
