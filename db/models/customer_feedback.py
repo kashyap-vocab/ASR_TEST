@@ -7,7 +7,10 @@ plus post-call disposition fields filled by the ops team.
 
 Links to CallMetadata (via call_id) and Customer (via agreement_no).
 
-If the table already exists without `remark`, add it with:
+If the table predates broader LLM backfill payloads, widen columns once on Postgres via:
+  `scripts/sql/widen_customer_feedback_for_llm_backfill.sql`
+
+If `remark` is missing entirely:
   ALTER TABLE customer_feedback ADD COLUMN remark TEXT;
 """
 from sqlalchemy import (
@@ -56,8 +59,8 @@ class CustomerFeedback(Base):
         index=True,
     )
 
-    # Denormalised contact reference
-    customer_phone = Column(String(20))
+    # Denormalised contact reference (allow formatted / international captures)
+    customer_phone = Column(String(32))
 
     # ── Identity & loan ─────────────────────────────────────────────────────
     identity_confirmed = Column(Boolean)
@@ -67,17 +70,17 @@ class CustomerFeedback(Base):
     # ── Payee details ────────────────────────────────────────────────────────
     payee = Column(String(100))
     payee_name = Column(String(100))
-    payee_contact = Column(String(20))
+    payee_contact = Column(Text)
 
     # ── Payment details ──────────────────────────────────────────────────────
     payment_date = Column(Date)
-    payment_amount = Column(String(100))
+    payment_amount = Column(Text)
     payment_mode = Column(String(50))
     payment_reason = Column(String(150))
 
     # ── Field executive ──────────────────────────────────────────────────────
     field_executive_name = Column(String(100))
-    field_executive_contact = Column(String(20))
+    field_executive_contact = Column(Text)
 
     # ── Call outcome / disposition ───────────────────────────────────────────
     customer_name = Column(String(150))

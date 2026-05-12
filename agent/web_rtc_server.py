@@ -16,8 +16,8 @@ if str(_project_root) not in sys.path:
 # Note: do NOT call logging.basicConfig() here — the LiveKit agents framework sets up its own
 # handlers (text + JSON) for each worker process. Calling basicConfig adds an extra text handler
 # that causes every log line to appear twice.
-for _noisy in ("livekit", "livekit.rtc", "livekit.agents", "livekit.plugins.sarvam", "livekit.plugins.sarvam.log",
-               "livekit.plugins.elevenlabs","livekit.plugins.deepgram", "livekit.plugins.google", "livekit.plugins.silero",
+for _noisy in ("livekit", "livekit.rtc", "livekit.agents",
+               "livekit.plugins.elevenlabs", "livekit.plugins.deepgram", "livekit.plugins.google", "livekit.plugins.silero",
                "livekit.plugins.turn_detector", "livekit.plugins.noise_cancellation", "httpx", "httpcore",
                "google_genai", "google.genai", "grpc",):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
@@ -35,8 +35,9 @@ from livekit.agents import (
     UserInputTranscribedEvent,
     room_io,
 )
-from livekit.plugins import deepgram, google, noise_cancellation, silero, sarvam
+from livekit.plugins import deepgram, google, noise_cancellation, silero
 
+from agent.priya_tts import PriyaTTS
 from agent.metrics import MetricsTracker
 from agent.survey_agent import SurveyAssistant
 
@@ -192,13 +193,8 @@ async def my_agent(ctx: agents.JobContext):
     #     voice_id="XswejgPhV7IAyZmwhk56"
     # )
 
-    # Sarvam TTS: bulbul-v3 model, simran voice
-    session_tts = sarvam.TTS(
-        model="bulbul:v3",
-        speaker="simran",
-        pace=1.0,
-        target_language_code="hi-IN",
-    )
+    # Priya TTS (HTTP): configured via PRIYA_TTS_URL env var.
+    session_tts = PriyaTTS()
     session = AgentSession(
         turn_detection=MultilingualModel(),  # type: ignore[arg-type]
         min_endpointing_delay=0.1,

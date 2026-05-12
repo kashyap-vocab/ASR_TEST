@@ -63,6 +63,12 @@ else
 fi
 echo "Python: $(which python)"
 
+# Turn detector (MultilingualModel) needs ONNX + vocab from Hugging Face cached locally.
+# Without this, jobs fail with: Could not find file "model_q8.onnx" / "languages.json".
+echo -e "\n${CYAN}Downloading LiveKit plugin assets (turn detector) if missing...${NC}"
+cd "$PROJECT_ROOT"
+python agent/web_rtc_server.py download-files
+
 # ---- Step 3: Start LiveKit Agent ----
 echo -e "\n${GREEN}[3/4] Starting LiveKit Agent...${NC}"
 cd "$PROJECT_ROOT"
