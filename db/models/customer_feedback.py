@@ -7,11 +7,9 @@ plus post-call disposition fields filled by the ops team.
 
 Links to CallMetadata (via call_id) and Customer (via agreement_no).
 
-If the table predates broader LLM backfill payloads, widen columns once on Postgres via:
-  `scripts/sql/widen_customer_feedback_for_llm_backfill.sql`
-
-If `remark` is missing entirely:
-  ALTER TABLE customer_feedback ADD COLUMN remark TEXT;
+Missing columns / narrow varchar widths on legacy Postgres are fixed idempotently by
+`apply_customer_feedback_schema_patches()` (runs after create_all on bridge-api startup
+and when using `python -m db.init_db`).
 """
 from sqlalchemy import (
     Column,

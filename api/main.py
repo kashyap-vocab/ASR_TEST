@@ -30,6 +30,7 @@ from smartflow_bridge import smartflo_websocket_endpoint
 from api.feedback_backfill_scheduler import periodic_feedback_backfill
 
 from db.database import engine, Base
+from db.init_db import apply_customer_feedback_schema_patches
 from db.models import Customer, CallMetadata, Conversation, CustomerFeedback  # noqa: F401
 
 
@@ -37,6 +38,7 @@ from db.models import Customer, CallMetadata, Conversation, CustomerFeedback  # 
 async def lifespan(_app: FastAPI):
     # Create all tables and sequences on startup (no-op if they already exist)
     Base.metadata.create_all(bind=engine)
+    apply_customer_feedback_schema_patches(engine)
     stop_event = asyncio.Event()
     backfill_task = asyncio.create_task(periodic_feedback_backfill(stop_event))
     try:
