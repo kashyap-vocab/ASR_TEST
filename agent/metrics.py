@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Optional
@@ -66,11 +67,27 @@ class ThresholdAlert:
 class MetricsTracker:
     _STT_LIMIT_MS = 500.0
     _LLM_TTFT_LIMIT_MS = 500.0
-    _TTS_LIMIT_MS = 600.0
     _LLM_LIMIT_MS = 2000.0
     _TOTAL_LIMIT_MS = 2000.0
+    # TTS total-duration alert thresholds (ms): HTTP / non-streaming engines need higher budgets.
+    _TTS_LIMIT_MS_DEFAULT = 600.0
+    _TTS_LIMIT_MS_BY_PROVIDER: dict[str, float] = {
+        "Priya": 3000.0,
+        "Sarvam": 600.0,
+        "ElevenLabs": 600.0,
+    }
 
-    def __init__(self) -> None:
+    def __init__(self, *, tts_provider: str | None = None) -> None:
+        env_limit = (os.getenv("METRICS_TTS_LIMIT_MS") or "").strip()
+        if env_limit:
+            self._tts_limit_ms = float(env_limit)
+        else:
+            name = (tts_provider or os.getenv("METRICS_TTS_PROVIDER") or "").strip()
+            self._tts_limit_ms = self._TTS_LIMIT_MS_BY_PROVIDER.get(
+                name, self._TTS_LIMIT_MS_DEFAULT
+            )
+        self._tts_provider = (tts_provider or os.getenv("METRICS_TTS_PROVIDER") or "").strip() or None
+
         self._usage_collector = metrics.UsageCollector()
         self._turns: dict[int, TurnMetrics] = {}
         self._current_turn_id = 0
@@ -101,7 +118,12 @@ class MetricsTracker:
     def print_session_summary(self, call_id: Optional[str] = None, agreement_no: Optional[str] = None) -> None:
         usage = self._usage_collector.get_summary()
         print("\n\n" + "=" * 70)
-        print(f"📊 SESSION METRICS SUMMARY | Agreement: {agreement_no or 'Unknown'}")
+        tts_hint = ""
+        if self._tts_provider:
+            tts_hint = f" | TTS: {self._tts_provider} (alert if total > {self._tts_limit_ms:.0f} ms)"
+        elif self._tts_limit_ms != self._TTS_LIMIT_MS_DEFAULT:
+            tts_hint = f" | TTS alert if total > {self._tts_limit_ms:.0f} ms"
+        print(f"📊 SESSION METRICS SUMMARY | Agreement: {agreement_no or 'Unknown'}{tts_hint}")
         print("=" * 70)
         for turn in self._turns.values():
             if turn.has_data():
@@ -148,7 +170,7 @@ class MetricsTracker:
             f"\n🔊 TTS: TTFB={turn.tts_ttfb_ms:.0f}ms  total={turn.tts_ms:.0f}ms  "
             f"audio={metric.audio_duration * _S_TO_MS:.0f}ms  chars={metric.characters_count}"
         )
-        self._alert_if_exceeded("TTS", turn.tts_ms, self._TTS_LIMIT_MS)
+        self._alert_if_exceeded("TTS", turn.tts_ms, self._tts_limit_ms)
 
     def _apply_vad(self, _turn: TurnMetrics, metric: metrics.VADMetrics) -> None:
         print(f"🎙️  VAD: {metric.inference_count} inferences  idle={metric.idle_time * _S_TO_MS:.0f}ms")
