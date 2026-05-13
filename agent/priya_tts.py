@@ -43,13 +43,14 @@ class _PriyaChunkedStream(tts.ChunkedStream):
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         request_id = utils.shortuuid()
+        frame_ms = int(os.getenv("PRIYA_TTS_FRAME_SIZE_MS", "80"))
         output_emitter.initialize(
             request_id=request_id,
             sample_rate=self._tts.sample_rate,
             num_channels=self._tts.num_channels,
             mime_type=self._tts._config.mime_type,
             stream=True,
-            frame_size_ms=200,
+            frame_size_ms=max(20, frame_ms),
         )
 
         segment_id = utils.shortuuid()
@@ -74,11 +75,24 @@ class _PriyaChunkedStream(tts.ChunkedStream):
                     body = (await resp.text())[:600]
                     raise APIStatusError(message=f"Priya TTS HTTP {resp.status}: {body}", status_code=resp.status)
 
-                audio_bytes = await self._tts._read_audio_from_response(resp)
-                if not audio_bytes:
-                    raise APIStatusError(message="Priya TTS returned empty audio", status_code=502)
+                stream_http = (os.getenv("PRIYA_TTS_STREAM_HTTP", "true") or "").strip().lower() in {
+                    "1",
+                    "true",
+                    "yes",
+                    "y",
+                    "on",
+                }
 
-                output_emitter.push(audio_bytes)
+                if stream_http and self._tts._should_stream_http_response(resp):
+                    pushed = await self._tts._stream_http_body_to_emitter(resp, output_emitter)
+                    if not pushed:
+                        raise APIStatusError(message="Priya TTS returned empty audio", status_code=502)
+                else:
+                    audio_bytes = await self._tts._read_audio_from_response(resp)
+                    if not audio_bytes:
+                        raise APIStatusError(message="Priya TTS returned empty audio", status_code=502)
+                    output_emitter.push(audio_bytes)
+
                 output_emitter.end_input()
         except asyncio.TimeoutError as e:
             raise APITimeoutError("Priya TTS request timed out") from e
@@ -93,6 +107,10 @@ class PriyaTTS(tts.TTS):
     LiveKit Agents TTS adapter for Priya TTS HTTP endpoint.
 
     Expected endpoint: POST {url} with JSON {"text": "<utterance>"}.
+
+    **Streaming playback:** For `audio/*` or `application/octet-stream` responses, the HTTP body
+    is pushed to LiveKit in chunks as it downloads (`PRIYA_TTS_STREAM_HTTP=true`), so playback
+    can start before the full file is received. JSON/base64 responses are still buffered.
 
     Response handling (auto):
     - If Content-Type looks like audio/*, treat body as raw audio bytes.
@@ -123,6 +141,8 @@ class PriyaTTS(tts.TTS):
         )
         self._config = cfg
 
+        # True "streaming" in LiveKit = SynthesizeStream/WebSocket; we use ChunkedStream + HTTP
+        # chunk download so the WAV/PCM decoder sees audio incrementally (lower time-to-first-byte).
         super().__init__(
             capabilities=tts.TTSCapabilities(streaming=False),
             sample_rate=cfg.sample_rate,
@@ -144,6 +164,52 @@ class PriyaTTS(tts.TTS):
 
     def synthesize(self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS) -> tts.ChunkedStream:
         return _PriyaChunkedStream(tts_instance=self, text=text, conn_options=conn_options)
+
+    def _should_stream_http_response(self, resp: aiohttp.ClientResponse) -> bool:
+        """Use chunked HTTP read when the response is clearly audio, not JSON."""
+        if self._config.response_mode == "json_base64":
+            return False
+        ct_main = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ct_main in ("application/json", "text/json") or ct_main.endswith("+json"):
+            return False
+        if self._config.response_mode == "raw_audio":
+            return True
+        if ct_main.startswith("audio/") or ct_main == "application/octet-stream":
+            return True
+        return False
+
+    async def _stream_http_body_to_emitter(
+        self,
+        resp: aiohttp.ClientResponse,
+        output_emitter: tts.AudioEmitter,
+    ) -> int:
+        """Return total bytes pushed. Streaming-safe for WAV/PCM; raw PCM as WAV may buffer."""
+        chunk_size = max(1024, int(os.getenv("PRIYA_TTS_STREAM_CHUNK_BYTES", "8192")))
+        mime_lower = (self._config.mime_type or "").lower()
+        expect_wav_container = mime_lower == "audio/wav" or mime_lower.endswith("/wav")
+
+        first = await resp.content.read(chunk_size)
+        if not first:
+            return 0
+
+        # Decoder expects WAV chunks; if server sends raw PCM but MIME is wav, we must wrap — needs full buffer.
+        if expect_wav_container and not first.startswith(b"RIFF"):
+            rest = await resp.content.read()
+            combined = first + rest
+            if not combined.startswith(b"RIFF"):
+                combined = self._wrap_pcm_as_wav(combined)
+            output_emitter.push(combined)
+            return len(combined)
+
+        total = len(first)
+        output_emitter.push(first)
+        while True:
+            chunk = await resp.content.read(chunk_size)
+            if not chunk:
+                break
+            total += len(chunk)
+            output_emitter.push(chunk)
+        return total
 
     def _wrap_pcm_as_wav(self, pcm: bytes) -> bytes:
         """

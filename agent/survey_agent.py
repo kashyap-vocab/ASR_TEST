@@ -193,7 +193,7 @@ Do NOT guess a callback date/time from conversation text; store_callback_request
             tools=end_call_tool.tools,
         )
 
-    # Greeting is handled by web_rtc_server.py (with transliteration).
+    # Greeting is handled by web_rtc_server.py.
     # on_enter() intentionally left empty to avoid duplicate greeting.
 
     def _store(self, key: str, value):

@@ -25,7 +25,6 @@ for _noisy in ("livekit", "livekit.rtc", "livekit.agents",
 logger = logging.getLogger(__name__)
 
 from dotenv import load_dotenv
-from google import genai
 from google.genai import types
 from livekit import agents, rtc
 from livekit.agents import (
@@ -83,8 +82,6 @@ def prewarm(proc: agents.JobProcess):
 async def my_agent(ctx: agents.JobContext):
     print(f"✅ Job accepted for room: {ctx.room.name}")
     import json as _json
-    tracker = MetricsTracker()
-    tracker.start_turn()
 
     # call_id in the new schema is the room name
     call_id = ctx.room.name or "unknown"
@@ -195,6 +192,9 @@ async def my_agent(ctx: agents.JobContext):
 
     # Priya TTS (HTTP): configured via PRIYA_TTS_URL env var.
     session_tts = PriyaTTS()
+    tracker = MetricsTracker(tts_provider=session_tts.provider)
+    tracker.start_turn()
+
     session = AgentSession(
         turn_detection=MultilingualModel(),  # type: ignore[arg-type]
         min_endpointing_delay=0.1,
@@ -269,8 +269,6 @@ async def my_agent(ctx: agents.JobContext):
         # ── Step 4: Start session ──────────────────────────────────────────────
         # session.start() internally calls ctx.connect() which is now a no-op
         # since we already connected above. The room is fully live here.
-        transliterate_task = asyncio.create_task(_transliterate_name(customer_name)) if customer_name else None
-
         await session.start(
             room=ctx.room,
             agent=SurveyAssistant(call_id=call_id, customer_name=customer_name, agreement_no=agreement_no,
@@ -297,20 +295,12 @@ async def my_agent(ctx: agents.JobContext):
             # Short pause for the audio pipeline (track subscription → μ-law forwarding)
             # to fully establish before we start TTS. Without this the customer
             # misses the first ~0.5 s of the greeting.
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(0.15)
         except asyncio.TimeoutError:
             logger.warning(f"[{call_id}] ⚠️ SmartFlo bridge never connected within 120s — aborting")
             return
 
-        # Get transliterated name (should be done by now — customer took time to answer)
-        hindi_name = customer_name
-        if transliterate_task:
-            try:
-                hindi_name = await asyncio.wait_for(transliterate_task, timeout=1.0)
-            except Exception:
-                hindi_name = customer_name
-
-        name_part = f"{hindi_name} जी" if hindi_name else "आप"
+        name_part = f"{customer_name} जी" if customer_name else "आप"
         greeting_text = (
             f"नमस्ते, मैं एल एंड टी फाइनेंस की तरफ़ से बात कर रही हूँ। "
             f"यह कॉल आपके पेमेंट अनुभव को जानने के लिए है। "
@@ -386,26 +376,6 @@ def _update_call_status_in_bg(call_id: str) -> None:
         _update_call_status_sync(call_id, "active")
     except Exception as exc:
         logger.error(f"[{call_id}] Failed to update call status: {exc}")
-
-
-async def _transliterate_name(name: str) -> str:
-    """Convert an English Indian name to Hindi Devanagari via Gemini."""
-    try:
-        client = genai.Client()
-        resp = await asyncio.wait_for(
-            client.aio.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=(
-                    "Convert this Indian name from English to Hindi Devanagari script. "
-                    f"Reply with ONLY the Devanagari name: {name}"
-                ),
-            ),
-            timeout=5.0,
-        )
-        return resp.text.strip()
-    except Exception as e:
-        logger.warning(f"Transliteration failed for '{name}': {e}")
-        return name
 
 
 server = agents.WorkerOptions(
