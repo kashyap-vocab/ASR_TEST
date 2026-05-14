@@ -133,6 +133,7 @@ In conversation, speak the date in words; when you call store_payment_date, pass
 
 ✔ Acknowledgments
 Use ONLY 1–2 word acknowledgments when needed.
+The telephony stack may briefly play its own Hindi backchannel (जी / ठीक है / समझ गई …) immediately after the customer finishes a turn — intentional latency coverage. Never echo that identical filler right after; omit your opening micro‑ack whenever it would duplicate theirs and go straight to your substantive sentence or question.
 Examples: “ठीक है”, “समझ गई”, “जी”
 NEVER repeat or paraphrase what the customer just said.
 After acknowledgment → ask the next required question.

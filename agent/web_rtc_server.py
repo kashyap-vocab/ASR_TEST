@@ -1,16 +1,46 @@
 import asyncio
 import logging
 import os
+import random
 import re
 import sys
+import time
 from pathlib import Path
-
-from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
 # Ensure project root is on sys.path
 _project_root = Path(__file__).parent.parent
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+def _bootstrap_ssl_ca_bundle() -> None:
+    """Point OpenSSL/Python at Mozilla CA certs when the platform bundle is missing.
+
+    python.org installs on macOS often hit ``SSLCertVerificationError`` for HTTPS
+    (e.g. Deepgram) until ``Install Certificates.command`` is run. Using ``certifi``
+    matches aiohttp/LiveKit and avoids flaky system trust stores.
+    """
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR") or os.environ.get(
+        "REQUESTS_CA_BUNDLE"
+    ):
+        return
+    try:
+        import certifi
+
+        pem = certifi.where()
+        os.environ["SSL_CERT_FILE"] = pem
+        os.environ["REQUESTS_CA_BUNDLE"] = pem
+    except ImportError:
+        pass
+
+
+_bootstrap_ssl_ca_bundle()
+
+from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
 # Keep low-level library loggers quiet; show agent-level logs
 # Note: do NOT call logging.basicConfig() here — the LiveKit agents framework sets up its own
@@ -24,7 +54,6 @@ for _noisy in ("livekit", "livekit.rtc", "livekit.agents",
 
 logger = logging.getLogger(__name__)
 
-from dotenv import load_dotenv
 from google.genai import types
 from livekit import agents, rtc
 from livekit.agents import (
@@ -34,19 +63,21 @@ from livekit.agents import (
     UserInputTranscribedEvent,
     room_io,
 )
+from livekit.agents.tts import StreamAdapter
 from livekit.plugins import deepgram, google, noise_cancellation, silero
 
-from agent.priya_tts import PriyaTTS
+from agent.hindi_sentence_tokenizer import HindiSentenceTokenizer
+from agent import latency_fillers
 from agent.metrics import MetricsTracker
+from agent.priya_tts import PriyaTTS
 from agent.survey_agent import SurveyAssistant
-
-load_dotenv()
 
 # Import database storage helpers
 
 
 # Module-level dict for end-call signal events (per call_id)
 call_end_signals: dict[str, asyncio.Event] = {}
+_latency_filler_last_mono: dict[str, float] = {}
 
 
 def _sanitize_assistant_text(text: str) -> str:
@@ -61,15 +92,46 @@ def _sanitize_assistant_text(text: str) -> str:
 # Prewarming
 # ============================================================================
 
+
+def _build_prewarm_llm() -> google.LLM:
+    """Gemini LLM for worker prewarm — adjust latency vs quality via env (see GEMINI_*)."""
+    model = (os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip()
+    temperature = float(os.getenv("GEMINI_TEMPERATURE", "0.1"))
+    max_raw = (os.getenv("GEMINI_MAX_OUTPUT_TOKENS") or "").strip()
+
+    kw: dict = {
+        "model": model,
+        "temperature": temperature,
+        "thinking_config": types.ThinkingConfig(include_thoughts=False),
+    }
+    if max_raw.isdigit():
+        kw["max_output_tokens"] = int(max_raw)
+
+    tp = os.getenv("GEMINI_TOP_P", "").strip()
+    if tp:
+        kw["top_p"] = float(tp)
+    tk = os.getenv("GEMINI_TOP_K", "").strip()
+    if tk:
+        kw["top_k"] = float(tk)
+
+    return google.LLM(**kw)
+
+
 def prewarm(proc: agents.JobProcess):
     print("🔥 PREWARMING MODELS...")
-    proc.userdata["vad"] = silero.VAD.load()
-    proc.userdata["stt"] = deepgram.STT(model="nova-3", language="hi")
-    proc.userdata["llm"] = google.LLM(
-        model="gemini-2.5-flash",
-        temperature=0.1,
-        thinking_config=types.ThinkingConfig(include_thoughts=False),
+    vad_min_silence_raw = os.getenv("SILERO_MIN_SILENCE_MS", "").strip()
+    vad_min_silence_s = 0.6
+    if vad_min_silence_raw.isdigit():
+        vad_min_silence_s = int(vad_min_silence_raw) / 1000.0
+    proc.userdata["vad"] = silero.VAD.load(min_silence_duration=vad_min_silence_s)
+    # interim_results/no_delay match Deepgram STT defaults; set explicitly for telephony/low-latency STT tuning.
+    proc.userdata["stt"] = deepgram.STT(
+        model="nova-3",
+        language="hi",
+        interim_results=True,
+        no_delay=True,
     )
+    proc.userdata["llm"] = _build_prewarm_llm()
     # MultilingualModel is NOT pre-warmed here — its __init__ calls
     # get_job_context().inference_executor which is unavailable outside a job.
     # It is instantiated per-session inside my_agent() instead.
@@ -190,9 +252,15 @@ async def my_agent(ctx: agents.JobContext):
     #     voice_id="XswejgPhV7IAyZmwhk56"
     # )
 
-    # Priya TTS (HTTP): configured via PRIYA_TTS_URL env var.
-    session_tts = PriyaTTS()
-    tracker = MetricsTracker(tts_provider=session_tts.provider)
+    # Priya TTS (HTTP POST per phrase). Priya advertises TTSCapabilities(streaming=False);
+    # AgentSession wraps that with SentenceTokenizer + chunked synthesis. Hindi needs
+    # `।`-aware splitting — default BlingFire is English‑centric — so use StreamAdapter explicitly.
+    _priya = PriyaTTS()
+    if os.getenv("PRIYA_HINDI_STREAMING", "1").strip().lower() in {"1", "true", "yes", "y", "on"}:
+        session_tts = StreamAdapter(tts=_priya, sentence_tokenizer=HindiSentenceTokenizer(), text_pacing=False)
+    else:
+        session_tts = _priya
+    tracker = MetricsTracker(tts_provider=_priya.provider)
     tracker.start_turn()
 
     session = AgentSession(
@@ -206,10 +274,38 @@ async def my_agent(ctx: agents.JobContext):
         preemptive_generation=True,
     )
 
+    def _maybe_play_latency_filler(user_text: str) -> None:
+        """Short Hindi backchannel queued before the agent reply (not added to chat history)."""
+        if not latency_fillers.fillers_enabled():
+            return
+        if not (user_text or "").strip():
+            return
+        sess = feedback_sessions.get(call_id)
+        if not sess or not sess.get("greeting_finished"):
+            return
+        now_m = time.monotonic()
+        debounce = latency_fillers.filler_debounce_s()
+        if debounce > 0 and (now_m - _latency_filler_last_mono.get(call_id, 0.0)) < debounce:
+            return
+        if random.random() >= latency_fillers.filler_probability():
+            return
+        phrase = latency_fillers.pick_random_phrase()
+        if not phrase:
+            return
+        try:
+            session.say(phrase, allow_interruptions=True, add_to_chat_ctx=False)
+            _latency_filler_last_mono[call_id] = now_m
+        except RuntimeError:
+            # Session closing or not running — ignore.
+            pass
+        except Exception as exc:
+            logger.debug("[%s] latency filler skipped: %s", call_id, exc)
+
     @session.on("user_input_transcribed")
     def on_user_input_transcribed(ev: UserInputTranscribedEvent):
         if ev.is_final:
             logger.info(f"[{call_id}] 👤 User Speech: {ev.transcript}")
+            _maybe_play_latency_filler(ev.transcript or "")
 
     @session.on("error")
     def on_session_error(err):
@@ -314,6 +410,9 @@ async def my_agent(ctx: agents.JobContext):
         except Exception as e:
             logger.warning(f"[{call_id}] Greeting say() error: {e}")
 
+        if call_id in feedback_sessions:
+            feedback_sessions[call_id]["greeting_finished"] = True
+
         # ── Step 5: Set up end-call signal and wait for room disconnect ────────
         # call_end_signals[call_id] was already created before session.start().
         # _signal_hangup() (passed to SurveyAssistant) will set it when end_call()
@@ -344,6 +443,7 @@ async def my_agent(ctx: agents.JobContext):
 
     finally:
         call_end_signals.pop(call_id, None)
+        _latency_filler_last_mono.pop(call_id, None)
         tracker.print_session_summary(call_id=call_id, agreement_no=agreement_no)
         try:
             from agent.db_storage import _persist_feedback_to_db_sync
