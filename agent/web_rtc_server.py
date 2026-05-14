@@ -57,6 +57,7 @@ logger = logging.getLogger(__name__)
 from google.genai import types
 from livekit import agents, rtc
 from livekit.agents import (
+    APIStatusError,
     AgentSession,
     MetricsCollectedEvent,
     ConversationItemAddedEvent,
@@ -71,6 +72,45 @@ from agent import latency_fillers
 from agent.metrics import MetricsTracker
 from agent.priya_tts import PriyaTTS
 from agent.survey_agent import SurveyAssistant
+
+_gemini_llm_stop_patch_applied = False
+
+
+def _patch_google_llm_allow_empty_finish_stop() -> None:
+    """Gemini sometimes ends with STOP and no streamed parts → plugin raises; common after EndCall."""
+
+    global _gemini_llm_stop_patch_applied
+    if _gemini_llm_stop_patch_applied:
+        return
+    if os.getenv("GEMINI_EMPTY_STOP_PATCH", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return
+    try:
+        from livekit.plugins.google import llm as _gllm
+    except ImportError:
+        return
+
+    _orig_run = _gllm.LLMStream._run
+
+    async def _run_tolerate_stop_no_body(self) -> None:
+        try:
+            await _orig_run(self)
+        except APIStatusError as e:
+            if e.message != "no response generated":
+                raise
+            body_flat = str(e.body or "").replace(" ", "").upper()
+            if "FINISHREASON.STOP" in body_flat:
+                logger.debug(
+                    "Gemini empty stream with STOP (benign—often immediately after end_call); not treating as failure."
+                )
+                return
+            raise
+
+    _gllm.LLMStream._run = _run_tolerate_stop_no_body  # type: ignore[method-assign]
+    _gemini_llm_stop_patch_applied = True
+
+
+_patch_google_llm_allow_empty_finish_stop()
+
 
 # Import database storage helpers
 
@@ -88,9 +128,58 @@ def _sanitize_assistant_text(text: str) -> str:
     return cleaned
 
 
-# ============================================================================
-# Prewarming
-# ============================================================================
+def _env_float(key: str, default: float) -> float:
+    raw = (os.getenv(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning("Invalid float for %s=%r — using %.4f", key, raw, default)
+        return default
+
+
+def _env_int(key: str, default: int) -> int:
+    raw = (os.getenv(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("Invalid int for %s=%r — using %s", key, raw, default)
+        return default
+
+
+def _silero_min_silence_s() -> float:
+    """Seconds of trailing silence before Silero considers speech ended. Env: SILERO_MIN_SILENCE_SECONDS or *_MS."""
+    sec_raw = (os.getenv("SILERO_MIN_SILENCE_SECONDS") or "").strip()
+    if sec_raw:
+        try:
+            return max(0.05, float(sec_raw))
+        except ValueError:
+            pass
+    ms = _env_int("SILERO_MIN_SILENCE_MS", 600)
+    return max(0.05, ms / 1000.0)
+
+
+def _deepgram_endpointing_ms() -> int:
+    """Deepgram streaming endpointing window (ms of silence → end of transcript). Env: DEEPGRAM_ENDPOINTING_MS."""
+    raw = (os.getenv("DEEPGRAM_ENDPOINTING_MS") or "25").strip().lower()
+    if raw in ("disable", "none", "off"):
+        return 0
+    try:
+        return max(0, int(float(raw)))
+    except ValueError:
+        return 25
+
+
+def _session_endpointing_delays() -> tuple[float, float]:
+    """LiveKit AgentSession delays (seconds) before emitting end-of-turn. Env: AGENT_*_ENDPOINTING_DELAY_S."""
+    min_s = max(0.0, _env_float("AGENT_MIN_ENDPOINTING_DELAY_S", 0.1))
+    max_s = max(0.0, _env_float("AGENT_MAX_ENDPOINTING_DELAY_S", 0.4))
+    if min_s > max_s:
+        min_s, max_s = max_s, min_s
+    return min_s, max_s
 
 
 def _build_prewarm_llm() -> google.LLM:
@@ -119,17 +208,15 @@ def _build_prewarm_llm() -> google.LLM:
 
 def prewarm(proc: agents.JobProcess):
     print("🔥 PREWARMING MODELS...")
-    vad_min_silence_raw = os.getenv("SILERO_MIN_SILENCE_MS", "").strip()
-    vad_min_silence_s = 0.6
-    if vad_min_silence_raw.isdigit():
-        vad_min_silence_s = int(vad_min_silence_raw) / 1000.0
+    vad_min_silence_s = _silero_min_silence_s()
     proc.userdata["vad"] = silero.VAD.load(min_silence_duration=vad_min_silence_s)
-    # interim_results/no_delay match Deepgram STT defaults; set explicitly for telephony/low-latency STT tuning.
+    dg_endpoint = _deepgram_endpointing_ms()
     proc.userdata["stt"] = deepgram.STT(
         model="nova-3",
         language="hi",
         interim_results=True,
         no_delay=True,
+        endpointing_ms=dg_endpoint,
     )
     proc.userdata["llm"] = _build_prewarm_llm()
     # MultilingualModel is NOT pre-warmed here — its __init__ calls
@@ -263,10 +350,22 @@ async def my_agent(ctx: agents.JobContext):
     tracker = MetricsTracker(tts_provider=_priya.provider)
     tracker.start_turn()
 
+    min_endpoint_s, max_endpoint_s = _session_endpointing_delays()
+    silero_s = _silero_min_silence_s()
+    dg_ms = _deepgram_endpointing_ms()
+    logger.info(
+        "[%s] EOU tuning — agent min/max_endpointing_delay=%.3fs/%.3fs, silero min_silence=%.3fs, deepgram endpointing_ms=%s",
+        call_id,
+        min_endpoint_s,
+        max_endpoint_s,
+        silero_s,
+        dg_ms,
+    )
+
     session = AgentSession(
         turn_detection=MultilingualModel(),  # type: ignore[arg-type]
-        min_endpointing_delay=0.1,
-        max_endpointing_delay=0.4,
+        min_endpointing_delay=min_endpoint_s,
+        max_endpointing_delay=max_endpoint_s,
         stt=ctx.proc.userdata["stt"],
         llm=ctx.proc.userdata["llm"],
         tts=session_tts,
