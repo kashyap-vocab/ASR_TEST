@@ -6,6 +6,7 @@ on:
       - main
       - dev
       - stable-callflow
+      - pilot
   workflow_dispatch:
 
 jobs:
