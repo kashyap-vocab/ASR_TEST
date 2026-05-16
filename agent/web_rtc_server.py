@@ -62,6 +62,7 @@ from livekit.agents import (
     MetricsCollectedEvent,
     ConversationItemAddedEvent,
     UserInputTranscribedEvent,
+    metrics as lk_metrics,
     room_io,
 )
 from livekit.agents.tts import StreamAdapter
@@ -171,6 +172,19 @@ def _deepgram_endpointing_ms() -> int:
         return max(0, int(float(raw)))
     except ValueError:
         return 25
+
+
+def _silence_prompt_seconds() -> float:
+    return max(1.0, _env_float("SILENCE_PROMPT_SECONDS", 10.0))
+
+
+def _silence_disconnect_seconds() -> float:
+    return max(1.0, _env_float("SILENCE_DISCONNECT_SECONDS", 10.0))
+
+
+def _silence_tts_idle_debounce_s() -> float:
+    """Wait this long after the last assistant TTS chunk before counting user silence."""
+    return max(0.3, _env_float("SILENCE_TTS_IDLE_DEBOUNCE_S", 1.5))
 
 
 def _session_endpointing_delays() -> tuple[float, float]:
@@ -362,6 +376,19 @@ async def my_agent(ctx: agents.JobContext):
         dg_ms,
     )
 
+    sil_watch: dict = {
+        "generation": 0,
+        "idle_task": None,
+        "awaiting_assistant_tts": False,
+        "disconnecting": False,
+    }
+
+    def _silence_cancel_idle() -> None:
+        t = sil_watch.get("idle_task")
+        if t and not t.done():
+            t.cancel()
+        sil_watch["idle_task"] = None
+
     session = AgentSession(
         turn_detection=MultilingualModel(),  # type: ignore[arg-type]
         min_endpointing_delay=min_endpoint_s,
@@ -372,6 +399,69 @@ async def my_agent(ctx: agents.JobContext):
         vad=ctx.proc.userdata["vad"],
         preemptive_generation=True,
     )
+
+    # ── User silence watchdog (arms only after assistant chat turns + TTS, not fillers) ──
+
+    def _silence_note_user_final() -> None:
+        sil_watch["generation"] += 1
+        _silence_cancel_idle()
+
+    def _silence_schedule_after_assistant_tts() -> None:
+        sess_fb = feedback_sessions.get(call_id)
+        if not sess_fb or not sess_fb.get("greeting_finished"):
+            return
+        if sil_watch.get("disconnecting"):
+            return
+        if not sil_watch.get("awaiting_assistant_tts"):
+            return
+        _silence_cancel_idle()
+
+        async def _silence_idle_then_escalate() -> None:
+            gen_start = sil_watch["generation"]
+            try:
+                await asyncio.sleep(_silence_tts_idle_debounce_s())
+                if sil_watch["generation"] != gen_start:
+                    return
+                sil_watch["awaiting_assistant_tts"] = False
+
+                await asyncio.sleep(_silence_prompt_seconds())
+                if sil_watch["generation"] != gen_start:
+                    return
+
+                phrase = "क्या आप मुझे सुन पा रहे हैं?"
+                buffer_transcript_turn(call_id=call_id, role="assistant", text=phrase)
+                logger.info("[%s] 🔇 Silence prompt — asking if caller can hear", call_id)
+                await session.say(phrase, allow_interruptions=True)
+                if sil_watch["generation"] != gen_start:
+                    return
+
+                gen_after_prompt = sil_watch["generation"]
+                await asyncio.sleep(_silence_disconnect_seconds())
+                if sil_watch["generation"] != gen_after_prompt:
+                    return
+
+                fb = feedback_sessions.setdefault(call_id, _default_feedback_session())
+                fb["silence_disconnect"] = True
+                fb["disposition"] = fb.get("disposition") or "Incomplete Call"
+                fb["sub_disposition"] = fb.get("sub_disposition") or "No Response"
+                logger.warning("[%s] 🔇 Silence disconnect — no caller response after check-in", call_id)
+                sil_watch["disconnecting"] = True
+                _signal_hangup()
+                try:
+                    shutdown = getattr(session, "shutdown", None)
+                    if callable(shutdown):
+                        await shutdown()
+                    else:
+                        disconnect_event.set()
+                except Exception as exc:
+                    logger.warning("[%s] Silence disconnect shutdown failed: %s", call_id, exc)
+                    disconnect_event.set()
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.warning("[%s] silence watchdog error: %s", call_id, exc)
+
+        sil_watch["idle_task"] = asyncio.create_task(_silence_idle_then_escalate())
 
     def _maybe_play_latency_filler(user_text: str) -> None:
         """Short Hindi backchannel queued before the agent reply (not added to chat history)."""
@@ -404,6 +494,7 @@ async def my_agent(ctx: agents.JobContext):
     def on_user_input_transcribed(ev: UserInputTranscribedEvent):
         if ev.is_final:
             logger.info(f"[{call_id}] 👤 User Speech: {ev.transcript}")
+            _silence_note_user_final()
             _maybe_play_latency_filler(ev.transcript or "")
 
     @session.on("error")
@@ -431,10 +522,14 @@ async def my_agent(ctx: agents.JobContext):
         if role_str_to_store in ("user", "assistant"):
             buffer_transcript_turn(call_id=call_id, role=role_str_to_store, text=text_to_store,
                                    speaker_id=speaker_id_to_store if role_str_to_store == "user" else None, )
+        if role_str_to_store == "assistant":
+            sil_watch["awaiting_assistant_tts"] = True
 
     @session.on("metrics_collected")
     def on_metrics_collected(ev: MetricsCollectedEvent):
         tracker.on_metrics(ev)
+        if isinstance(ev.metrics, lk_metrics.TTSMetrics):
+            _silence_schedule_after_assistant_tts()
 
     # ── Step 3: Register participant_connected BEFORE session.start() ─────────
     # If the customer answers while the greeting TTS is playing, this event fires
@@ -541,6 +636,7 @@ async def my_agent(ctx: agents.JobContext):
         await disconnect_event.wait()
 
     finally:
+        _silence_cancel_idle()
         call_end_signals.pop(call_id, None)
         _latency_filler_last_mono.pop(call_id, None)
         tracker.print_session_summary(call_id=call_id, agreement_no=agreement_no)
