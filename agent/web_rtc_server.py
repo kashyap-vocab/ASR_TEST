@@ -48,6 +48,7 @@ from livekit.plugins.turn_detector.multilingual import MultilingualModel
 # that causes every log line to appear twice.
 for _noisy in ("livekit", "livekit.rtc", "livekit.agents",
                "livekit.plugins.elevenlabs", "livekit.plugins.deepgram", "livekit.plugins.google", "livekit.plugins.silero",
+               "livekit.plugins.sarvam",
                "livekit.plugins.turn_detector", "livekit.plugins.noise_cancellation", "httpx", "httpcore",
                "google_genai", "google.genai", "grpc",):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
@@ -65,13 +66,13 @@ from livekit.agents import (
     metrics as lk_metrics,
     room_io,
 )
-from livekit.agents.tts import StreamAdapter
-from livekit.plugins import deepgram, google, noise_cancellation, silero
+# from livekit.agents.tts import StreamAdapter  # Priya + Hindi sentence streaming only
+from livekit.plugins import deepgram, google, noise_cancellation, sarvam, silero
 
-from agent.hindi_sentence_tokenizer import HindiSentenceTokenizer
+# from agent.hindi_sentence_tokenizer import HindiSentenceTokenizer
 from agent import latency_fillers
 from agent.metrics import MetricsTracker
-from agent.priya_tts import PriyaTTS
+# from agent.priya_tts import PriyaTTS
 from agent.survey_agent import SurveyAssistant
 
 _gemini_llm_stop_patch_applied = False
@@ -353,15 +354,24 @@ async def my_agent(ctx: agents.JobContext):
     #     voice_id="XswejgPhV7IAyZmwhk56"
     # )
 
+    # Sarvam Bulbul v3 (streaming WebSocket). Requires SARVAM_API_KEY.
+    _sarvam_tts = sarvam.TTS(
+        target_language_code="hi-IN",
+        model="bulbul:v3",
+        speaker="simran",
+    )
+    session_tts = _sarvam_tts
+    tracker = MetricsTracker(tts_provider=_sarvam_tts.provider)
+
     # Priya TTS (HTTP POST per phrase). Priya advertises TTSCapabilities(streaming=False);
     # AgentSession wraps that with SentenceTokenizer + chunked synthesis. Hindi needs
     # `।`-aware splitting — default BlingFire is English‑centric — so use StreamAdapter explicitly.
-    _priya = PriyaTTS()
-    if os.getenv("PRIYA_HINDI_STREAMING", "1").strip().lower() in {"1", "true", "yes", "y", "on"}:
-        session_tts = StreamAdapter(tts=_priya, sentence_tokenizer=HindiSentenceTokenizer(), text_pacing=False)
-    else:
-        session_tts = _priya
-    tracker = MetricsTracker(tts_provider=_priya.provider)
+    # _priya = PriyaTTS()
+    # if os.getenv("PRIYA_HINDI_STREAMING", "1").strip().lower() in {"1", "true", "yes", "y", "on"}:
+    #     session_tts = StreamAdapter(tts=_priya, sentence_tokenizer=HindiSentenceTokenizer(), text_pacing=False)
+    # else:
+    #     session_tts = _priya
+    # tracker = MetricsTracker(tts_provider=_priya.provider)
     tracker.start_turn()
 
     min_endpoint_s, max_endpoint_s = _session_endpointing_delays()
