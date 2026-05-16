@@ -360,6 +360,19 @@ async def my_agent(ctx: agents.JobContext):
         model="bulbul:v3",
         speaker="simran",
     )
+    # The plugin pools WebSockets with a long max session lifetime. Sarvam may close a socket
+    # after a session while the client still hands it out from the pool →
+    # "Cannot write to closing transport" on the next synth. Force a fresh socket per session
+    # until the plugin exposes this (see livekit/agents#5268). Optional override: seconds, or 0.
+    _sarvam_pool_max_dur = (os.getenv("SARVAM_WS_POOL_MAX_DURATION_S") or "0").strip()
+    try:
+        _sarvam_tts._pool._max_session_duration = float(_sarvam_pool_max_dur)
+    except ValueError:
+        logger.warning(
+            "Invalid SARVAM_WS_POOL_MAX_DURATION_S=%r — using 0 (no WebSocket reuse)",
+            _sarvam_pool_max_dur,
+        )
+        _sarvam_tts._pool._max_session_duration = 0.0
     session_tts = _sarvam_tts
     tracker = MetricsTracker(tts_provider=_sarvam_tts.provider)
 

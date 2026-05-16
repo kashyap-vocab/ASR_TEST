@@ -1,9 +1,76 @@
 import asyncio
+import os
+import re
+from collections.abc import AsyncGenerator, AsyncIterable
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
+from livekit import rtc
 from livekit.agents import Agent, function_tool
 from livekit.agents.beta.tools import EndCallTool
+from livekit.agents.voice.agent import ModelSettings
+
+
+# Sarvam bulbul hi-IN rejects chunks that have printable text but zero Devanagari → websocket dies;
+# buffering until Devanagari appears avoids stray punctuation/markdown leading the stream.
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_SARVAM_HI_GUARD_DEFAULT = "जी। "
+
+
+def _strip_tts_markup_chunks(text: str) -> str:
+    """Roughly align with web_rtc_server assistant cleanup—safe across streaming deltas."""
+    cleaned = re.sub(r"```[\s\S]*?```", "", text).strip()
+    cleaned = re.sub(r"\{[^{}]*tool[^{}]*\}", "", cleaned, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _normalize_fe_mobile_10(raw: str | None) -> str | None:
+    """Normalize field-executive phone to exactly 10 Indian mobile digits or return None."""
+    if not raw or not raw.strip():
+        return None
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if not digits:
+        return None
+    d = digits
+    for _ in range(6):
+        if len(d) == 10:
+            return d
+        if len(d) > 10 and d.startswith("0"):
+            d = d[1:]
+            continue
+        if len(d) >= 12 and d.startswith("91"):
+            d = d[2:]
+            continue
+        if len(d) == 11 and d.startswith("91"):
+            d = d[2:]
+            continue
+        break
+    return d if len(d) == 10 else None
+
+
+async def _guarded_text_for_sarvam_hi(text: AsyncIterable[str]) -> AsyncGenerator[str, None]:
+    prefix_env = (os.getenv("SARVAM_HI_GUARD_PREFIX") or "").strip()
+    prefix = prefix_env or _SARVAM_HI_GUARD_DEFAULT
+    pending = ""
+
+    async for delta in text:
+        pending += delta
+        if not pending.strip():
+            continue
+        if _DEVANAGARI_RE.search(pending):
+            out = _strip_tts_markup_chunks(pending).strip()
+            pending = ""
+            if out:
+                yield out
+
+    if not pending.strip():
+        return
+    if not _DEVANAGARI_RE.search(pending):
+        pending = prefix + pending.lstrip()
+    out = _strip_tts_markup_chunks(pending).strip()
+    if out:
+        yield out
 
 
 class SurveyAssistant(Agent):
@@ -92,6 +159,7 @@ This block is **mandatory** whenever payment went through a फील्ड ए�
 
 • First collect **फील्ड एग्ज़ीक्यूटिव का पूरा नाम** — call store_field_executive(name, contact="") after they answer.
 • Then collect **संपर्क नंबर** — call store_field_executive(name=same_name, contact=number) so BOTH name and contact are stored before continuing.
+• FE मोबाइल भारत का **१० अंकों का** नंबर होना चाहिए (+९१ या अगले शून्य की अनुमति — टूल सामान्य रूप से साफ़ करके जाँचता है। अगर अप्रचलित या गलत लंबाई है तो वही टूल सूचना देगा; फिर से पूछें)।
 
 Do NOT skip either field. Do NOT advance to summary until नाम और नंबर दोनों मिल चुके हों।
 
@@ -146,8 +214,9 @@ Strictly Always write the abbreviation in Capital letters or in Devanagari. For 
 “ठीक है, किस तारीख को भुगतान किया था?”
 
 ✔ Question Discipline
-Ask ONLY ONE question at a time.
-Never repeat answered questions.
+Ask ONLY ONE verbal question at a time to the caller.
+Internally after each caller turn you may populate **many** slots via parallel `store_*` calls — that is encouraged when they gave rich detail once.
+Never repeat answered questions **and never re-confirm** each stored field with a separate question unless something was unclear or contradictory.
 Accept information in any order.
 If corrected, update mentally and move on gracefully.
 
@@ -244,6 +313,13 @@ After both are confirmed, call store_callback_schedule(date, time) using:
             tools=end_call_tool.tools,
         )
 
+    async def tts_node(
+        self, text: AsyncIterable[str], model_settings: ModelSettings
+    ) -> AsyncGenerator[rtc.AudioFrame, None]:
+        guarded = _guarded_text_for_sarvam_hi(text)
+        async for frame in Agent.default.tts_node(self, guarded, model_settings):
+            yield frame
+
     # Greeting is handled by web_rtc_server.py.
     # on_enter() intentionally left empty to avoid duplicate greeting.
 
@@ -276,6 +352,8 @@ After both are confirmed, call store_callback_schedule(date, time) using:
     async def store_identity_confirmed(self, status: str) -> str:
         """
         Store identity confirmation status.
+        Call this as soon as the caller clearly confirms—or clearly denies—they are the right person; if they already volunteered that in their last turn along with other details, store YES/NO **before** asking anything else verbally.
+
         Args:
             status: YES or NO or NOT_AVAILABLE or SENSITIVE_SITUATION
         """
@@ -290,6 +368,8 @@ After both are confirmed, call store_callback_schedule(date, time) using:
     async def store_loan_taken(self, has_loan: bool) -> str:
         """
         Store whether customer has taken a loan.
+        If they already answered loan/payment facts in one reply, infer has_loan from context and store without re-asking this yes/no aloud.
+
         Args:
             has_loan: True if customer has loan, False otherwise
         """
@@ -300,6 +380,8 @@ After both are confirmed, call store_callback_schedule(date, time) using:
     async def store_last_month_payment(self, value: str) -> str:
         """
         Store last month payment status.
+        If payment details implied last-month payment clearly, summarize that in ``value`` and store—do not ask the canned last-month question again.
+
         Args:
             value: What the customer said about last month payment
         """
@@ -377,14 +459,27 @@ After both are confirmed, call store_callback_schedule(date, time) using:
     async def store_field_executive(self, name: str, contact: str = "") -> str:
         """
         Store field executive details if payment was made via field executive.
+        When ``contact`` is non-empty it must normalize to exactly 10 digits (Indian mobile).
+        Leading +91 / 91 or a single leading 0 is stripped; otherwise rejection with no contact stored.
+
         Args:
             name: Name of the field executive
-            contact: Contact number of the field executive
+            contact: Mobile number — 10 digits after normalization (empty string when collecting name only).
         """
         self._store_payment("field_executive_name", name)
-        if contact:
-            self._store_payment("field_executive_contact", contact)
-        return f"Stored field_executive: name={name}, contact={contact}. Proceed to next question."
+        if contact and str(contact).strip():
+            norm = _normalize_fe_mobile_10(str(contact))
+            if norm is None:
+                return (
+                    "फील्ड एग्ज़ीक्यूटिव का मोबाइल नंबर सही नहीं लगता — भारत का पूरा दस अंकों वाला मोबाइल "
+                    "(जैसे नौ आठ सात…) चाहिए। नाम सुरक्षित रखा गया है; कृपया ग्राहक से नंबर दोबारा पूछें। "
+                    "Do NOT store field_executive_contact until a valid 10-digit number."
+                )
+            self._store_payment("field_executive_contact", norm)
+            return (
+                f"Stored field_executive: name={name}, contact={norm} (validated 10 digits). Proceed to next question."
+            )
+        return f"Stored field_executive name only: name={name}. Ask for FE 10-digit mobile next."
 
     @function_tool()
     async def complete_survey(self, confirmed: bool) -> str:
