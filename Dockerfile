@@ -42,7 +42,8 @@ RUN touch /app/agent/__init__.py
 RUN printf '#!/usr/bin/env python\nimport sys\nimport os\n\nos.chdir("/app")\nsys.path.insert(0, "/app")\n\nif __name__ == "__main__":\n   # Default: run the agent\n    from livekit import agents\n    from agent.web_rtc_server import server\n    print("🚀 Starting agent...")\n    agents.cli.run_app(server)\n' > /app/start_agent.py && \
     chmod +x /app/start_agent.py
 
-# Delete ONLY the .py files that have been compiled to .so (to protect IP)
+# Delete ONLY the .py sources that ship as compiled extensions (.so). Python loads the .so —
+# edits to *.py below do nothing at runtime until the image is rebuilt (no bind mount overrides).
 RUN rm -f /app/agent/db_storage.py \
     /app/agent/metrics.py \
     /app/agent/survey_agent.py \
