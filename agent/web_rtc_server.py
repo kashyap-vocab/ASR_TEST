@@ -185,7 +185,7 @@ def _silence_disconnect_seconds() -> float:
 
 def _silence_tts_idle_debounce_s() -> float:
     """Wait this long after the last assistant TTS chunk before counting user silence."""
-    return max(0.3, _env_float("SILENCE_TTS_IDLE_DEBOUNCE_S", 1.5))
+    return max(0.3, _env_float("SILENCE_TTS_IDLE_DEBOUNCE_S", 5.0))
 
 
 def _session_endpointing_delays() -> tuple[float, float]:
