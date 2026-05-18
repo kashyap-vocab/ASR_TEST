@@ -159,7 +159,8 @@ This block is **mandatory** whenever payment went through a फील्ड ए�
 
 • First collect **फील्ड एग्ज़ीक्यूटिव का पूरा नाम** — call store_field_executive(name, contact="") after they answer.
 • Then collect **संपर्क नंबर** — call store_field_executive(name=same_name, contact=number) so BOTH name and contact are stored before continuing.
-• FE मोबाइल भारत का **१० अंकों का** नंबर होना चाहिए (+९१ या अगले शून्य की अनुमति — टूल सामान्य रूप से साफ़ करके जाँचता है। अगर अप्रचलित या गलत लंबाई है तो वही टूल सूचना देगा; फिर से पूछें)।
+• FE मोबाइल भारत का **१० अंकों का** नंबर होना चाहिए (+९१ या अगले शून्य की अनुमति — टूल सामान्य रूप से साफ़ करके जाँचता है)।
+• अगर टूल बताए कि नंबर अवैध है, न आगे बढ़ें: ग्राहक से एक सवाल में स्पष्ट कहें कि कृपया **वैध दस अंकों का** भारतीय मोबाइल नंबर बताएँ; फिर वही नाम रखकर दोबारा store_field_executive कॉल करें।
 
 Do NOT skip either field. Do NOT advance to summary until नाम और नंबर दोनों मिल चुके हों।
 
@@ -471,15 +472,19 @@ After both are confirmed, call store_callback_schedule(date, time) using:
             norm = _normalize_fe_mobile_10(str(contact))
             if norm is None:
                 return (
-                    "फील्ड एग्ज़ीक्यूटिव का मोबाइल नंबर सही नहीं लगता — भारत का पूरा दस अंकों वाला मोबाइल "
-                    "(जैसे नौ आठ सात…) चाहिए। नाम सुरक्षित रखा गया है; कृपया ग्राहक से नंबर दोबारा पूछें। "
-                    "Do NOT store field_executive_contact until a valid 10-digit number."
+                    "संपर्क सहेजा नहीं गया — यह वैध दस अंकों का भारतीय मोबाइल नंबर नहीं बना। नाम सुरक्षित है। "
+                    "ग्राहक को विनम्रता से कहें: कृपया फील्ड एग्ज़ीक्यूटिव का **वैध दस अंकों का** मोबाइल नंबर बताएँ "
+                    "(सिर्फ दस अंक, पूरा नंबर)। फिर इसी नाम के साथ store_field_executive दोबारा कॉल करें। "
+                    "Do NOT store field_executive_contact until validation succeeds."
                 )
             self._store_payment("field_executive_contact", norm)
             return (
                 f"Stored field_executive: name={name}, contact={norm} (validated 10 digits). Proceed to next question."
             )
-        return f"Stored field_executive name only: name={name}. Ask for FE 10-digit mobile next."
+        return (
+            f"Stored field_executive name only: name={name}. "
+            "Ask the customer for a valid 10-digit Indian mobile for this field executive, then call store_field_executive again with contact filled."
+        )
 
     @function_tool()
     async def complete_survey(self, confirmed: bool) -> str:
