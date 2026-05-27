@@ -2,7 +2,7 @@ import { useRef, useState } from 'react'
 import DateRangePicker from './DateRangePicker'
 import DownloadSection from './DownloadSection'
 
-export default function InitialView({ dateRange, setDateRange, filters, setFilters, onUpload, onDownload }) {
+export default function InitialView({ dateRange, setDateRange, filters, setFilters, onUpload, onDownload, downloading = false }) {
   const fileInputRef = useRef()
   const [isUploading, setIsUploading] = useState(false)
 
@@ -92,8 +92,8 @@ export default function InitialView({ dateRange, setDateRange, filters, setFilte
           <DownloadSection
             filters={filters}
             setFilters={setFilters}
-            // onDownload will trigger window.open with params in App.js
             onDownload={onDownload}
+            downloading={downloading}
           />
         </div>
 

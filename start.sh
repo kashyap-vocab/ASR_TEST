@@ -107,9 +107,11 @@ if [ "$1" = "--ngrok" ]; then
         if [ "$NGROK_URL" != "N/A" ]; then
             echo -e "  Global URL: ${GREEN}${NGROK_URL}${NC}"
             echo -e "  SmartFlo WS: ${GREEN}${NGROK_URL/https/wss}/smartflo/stream${NC}"
+            echo -e "  SmartFlo Webhook: ${GREEN}${NGROK_URL}/smartflo/webhook${NC}"
             echo ""
-            echo -e "  ${YELLOW}Update your SmartFlo dashboard WebSocket URL to:${NC}"
-            echo -e "  ${CYAN}${NGROK_URL/https/wss}/smartflo/stream${NC}"
+            echo -e "  ${YELLOW}Update your SmartFlo dashboard:${NC}"
+            echo -e "  WebSocket URL → ${CYAN}${NGROK_URL/https/wss}/smartflo/stream${NC}"
+            echo -e "  Webhook URL   → ${CYAN}${NGROK_URL}/smartflo/webhook${NC} (Outbound / Click to Call / Hangup)"
         else
             echo -e "  ${YELLOW}ngrok started but could not extract URL. Check http://localhost:4040${NC}"
         fi

@@ -6,12 +6,11 @@ __pycache__
 *.pyc
 *.pyo
 *.pyd
-tests
 venv
-README.md
 certs.sh
 frontend/node_modules
 frontend/build
+.idea/
 
 # AI-agent
 .claude

@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 def _is_enabled() -> bool:
-    raw = os.getenv("ENABLE_LLM_FEEDBACK_BACKFILL", "true").strip().lower()
+    raw = os.getenv("ENABLE_LLM_FEEDBACK_BACKFILL", "false").strip().lower()
     return raw in {"1", "true", "yes", "y", "on"}
 
 

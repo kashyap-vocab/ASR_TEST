@@ -1,7 +1,7 @@
 """
 CustomerFeedback ORM model.
 
-Maps to: CUSTOMER_FEEDBACK_TABLE
+Maps to: customer_feedback
 One row per call outcome — stores all structured data collected by the agent
 plus post-call disposition fields filled by the ops team.
 
@@ -11,23 +11,23 @@ Missing columns / narrow varchar widths on legacy Postgres are fixed idempotentl
 `apply_customer_feedback_schema_patches()` (runs after create_all on bridge-api startup
 and when using `python -m db.init_db`).
 """
-from sqlalchemy import (
-    Column,
-    BigInteger,
-    String,
-    Boolean,
-    Date,
-    Time,
-    DateTime,
-    JSON,
-    Text,
-    ForeignKey,
-    Index,
-)
-from sqlalchemy.orm import relationship
-from sqlalchemy.sql import func
 from datetime import datetime
 from zoneinfo import ZoneInfo
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Column,
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    JSON,
+    String,
+    Text,
+    Time,
+)
+from sqlalchemy.orm import relationship
 
 from db.database import Base
 
@@ -41,7 +41,6 @@ class CustomerFeedback(Base):
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
 
-    # FK to CallMetadata
     call_id = Column(
         String(64),
         ForeignKey("call_metadata.call_id", ondelete="SET NULL"),
@@ -49,7 +48,6 @@ class CustomerFeedback(Base):
         index=True,
     )
 
-    # FK to Customer
     agreement_no = Column(
         String(64),
         ForeignKey("customer_data.agreement_no", ondelete="SET NULL"),
@@ -57,46 +55,37 @@ class CustomerFeedback(Base):
         index=True,
     )
 
-    # Denormalised contact reference (allow formatted / international captures)
     customer_phone = Column(String(32))
 
-    # ── Identity & loan ─────────────────────────────────────────────────────
     identity_confirmed = Column(Boolean)
     loan_taken = Column(Boolean)
     last_month_payment = Column(Boolean)
 
-    # ── Payee details ────────────────────────────────────────────────────────
     payee = Column(String(100))
     payee_name = Column(String(100))
     payee_contact = Column(Text)
 
-    # ── Payment details ──────────────────────────────────────────────────────
     payment_date = Column(Date)
     payment_amount = Column(Text)
     payment_mode = Column(String(50))
     payment_reason = Column(String(150))
 
-    # ── Field executive ──────────────────────────────────────────────────────
     field_executive_name = Column(String(100))
     field_executive_contact = Column(Text)
+    fe_payment_channel = Column(String(50))
+    fe_online_payment_to = Column(String(50))
+    fe_cash_receipt_provided = Column(String(20))
 
-    # ── Call outcome / disposition ───────────────────────────────────────────
     customer_name = Column(String(150))
-    # Disposition hierarchy:
-    # disposition -> sub_disposition -> sub_sub_disposition
-    # Example: Connect -> Complete Call -> Full Survey Completed
     disposition = Column(String(100))
     sub_disposition = Column(String(100))
     sub_sub_disposition = Column(String(100))
-    # Short rationale for sub_disposition (e.g. LLM backfill or manual ops notes)
     remark = Column(Text)
 
-    # ── Campaign metadata ────────────────────────────────────────────────────
     campaign_name = Column(String(100), default="PL")
     callback_date = Column(Date)
     callback_time = Column(Time)
 
-    # ── Audit timestamps (all in IST) ────────────────────────────────────────
     started_at = Column(DateTime(timezone=True))
     created_at = Column(
         DateTime(timezone=True),
@@ -105,13 +94,9 @@ class CustomerFeedback(Base):
     )
     call_timestamp = Column(DateTime(timezone=True))
 
-    # ── Full conversation transcript (JSON blob) ──────────────────────────────
     conversation_json = Column(JSON)
-
-    # ── Cross-reference ──────────────────────────────────────────────────────
     conversation_id = Column(String(64))
 
-    # Relationships
     call_record = relationship("CallMetadata", back_populates="feedbacks")
     customer = relationship("Customer", back_populates="feedbacks")
 

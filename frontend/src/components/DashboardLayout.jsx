@@ -15,6 +15,7 @@ export default function DashboardLayout({
   filters,
   setFilters,
   onDownload,
+  downloading = false,
   onReset,
   API_BASE,
 }) {
@@ -217,6 +218,7 @@ export default function DashboardLayout({
           filters={filters}
           setFilters={setFilters}
           onDownload={onDownload}
+          downloading={downloading}
         />
 
         {/* Dynamic Content Area */}

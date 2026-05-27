@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -24,6 +24,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from db.database import SessionLocal
 from db.models import Conversation, CustomerFeedback
+from db.telephonic_report_storage import lookup_smartflo_call_id
+
+IST = ZoneInfo("Asia/Kolkata")
 
 ALLOWED_DISPOSITION_TREE: dict[str, dict[str, set[str]]] = {
     "Connect": {
@@ -141,6 +144,24 @@ def _safe_str(value: Any) -> str | None:
     return text or None
 
 
+def _to_ist(dt: datetime | None) -> datetime | None:
+    """Normalize a datetime to Asia/Kolkata (IST)."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(IST)
+
+
+def _timestamps_from_turns(
+    turns: list[Conversation],
+) -> tuple[datetime | None, datetime | None]:
+    """Return (started_at, call_timestamp) in IST from first/last turn timestamps."""
+    if not turns:
+        return None, None
+    return _to_ist(turns[0].created_at), _to_ist(turns[-1].created_at)
+
+
 def _apply_callback_fields_ist(
     feedback: CustomerFeedback, disposition: str, sub_disposition: str | None
 ) -> None:
@@ -158,7 +179,7 @@ def _apply_callback_fields_ist(
     prior backfill or other source cannot leave stale callback metadata.
     """
     if disposition == "Call Back" and sub_disposition == "Scheduled Call Back":
-        now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+        now_ist = datetime.now(IST)
         feedback.callback_date = now_ist.date()
         feedback.callback_time = now_ist.time().replace(microsecond=0)
     else:
@@ -195,7 +216,7 @@ def _finalize_remark(
 
 
 def _infer_feedback_from_transcript(client: genai.Client, transcript: str) -> dict[str, Any]:
-    ref = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    ref = datetime.now(IST).date()
     ref_year = ref.year
     this_month_label = date(ref.year, ref.month, 1).strftime("%B %Y")
     if ref.month == 1:
@@ -219,6 +240,9 @@ Given transcript lines, return STRICT JSON only with this exact schema:
   "payment_reason": string|null,
   "field_executive_name": string|null,
   "field_executive_contact": string|null,
+  "fe_payment_channel": string|null,
+  "fe_online_payment_to": string|null,
+  "fe_cash_receipt_provided": string|null,
   "customer_name": string|null,
   "disposition": "Connect"|"Wrong Number"|"Call Back"|null,
   "sub_disposition": string|null,
@@ -322,8 +346,7 @@ def run_backfill_once() -> dict[str, int]:
     skipped = 0
 
     with SessionLocal() as db:
-        # Process all agreements present in conversation (not just missing),
-        # so incomplete and technical/no-response style outcomes are updated too.
+        # Only backfill agreements that have conversation data but no disposition yet.
         conv_agreements = {
             row[0]
             for row in db.query(Conversation.agreement_no)
@@ -332,9 +355,20 @@ def run_backfill_once() -> dict[str, int]:
             .all()
         }
         all_agreements = sorted(conv_agreements)
-        print(f"[LLM-BACKFILL] Total agreement_no in conversation to classify: {len(all_agreements)}")
+        print(
+            f"[LLM-BACKFILL] Agreements with conversation data: {len(all_agreements)}"
+        )
 
         for agreement_no in all_agreements:
+            existing_feedback = (
+                db.query(CustomerFeedback)
+                .filter(CustomerFeedback.agreement_no == agreement_no)
+                .first()
+            )
+            if existing_feedback and existing_feedback.disposition:
+                skipped += 1
+                continue
+
             call_id, turns = _pick_latest_turn_set(db, agreement_no)
             if not turns:
                 skipped += 1
@@ -373,8 +407,16 @@ def run_backfill_once() -> dict[str, int]:
                 feedback = CustomerFeedback(call_id=call_id)
                 db.add(feedback)
 
+            started_at, call_timestamp = _timestamps_from_turns(turns)
+
+            feedback.call_id = call_id
             feedback.agreement_no = agreement_no
             feedback.customer_phone = turns[-1].customer_phone
+            feedback.started_at = started_at
+            feedback.call_timestamp = call_timestamp
+            feedback.conversation_id = (
+                lookup_smartflo_call_id(feedback.customer_phone) or call_id
+            )
             feedback.identity_confirmed = _to_bool(inferred.get("identity_confirmed"))
             feedback.loan_taken = _to_bool(inferred.get("loan_taken"))
             feedback.last_month_payment = _to_bool(inferred.get("last_month_payment"))
@@ -387,6 +429,9 @@ def run_backfill_once() -> dict[str, int]:
             feedback.payment_reason = _safe_str(inferred.get("payment_reason"))
             feedback.field_executive_name = _safe_str(inferred.get("field_executive_name"))
             feedback.field_executive_contact = _safe_str(inferred.get("field_executive_contact"))
+            feedback.fe_payment_channel = _safe_str(inferred.get("fe_payment_channel"))
+            feedback.fe_online_payment_to = _safe_str(inferred.get("fe_online_payment_to"))
+            feedback.fe_cash_receipt_provided = _safe_str(inferred.get("fe_cash_receipt_provided"))
             feedback.customer_name = _safe_str(inferred.get("customer_name"))
             disposition = _normalize_disposition(inferred.get("disposition"))
             sub_disp = _normalize_sub_disposition(inferred.get("sub_disposition"))

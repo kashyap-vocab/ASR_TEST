@@ -13,7 +13,9 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
 from api.smartflo_client import get_smartflo_client
+from db.telephonic_report_storage import upsert_from_call_initiated
 from db.database import get_db
+from db.export_utils import EXPORT_TABLES, build_excel_response, query_export_rows
 from db.models import CallMetadata, Customer
 
 logger = logging.getLogger(__name__)
@@ -185,6 +187,48 @@ async def list_customers(skip: int = 0, limit: int = 500, db: Session = Depends(
     return result
 
 
+@router.get("/customers/download")
+async def download_data(
+        start=Query(default=""),
+        end=Query(default=""),
+        disposition=Query(default="All"),
+        call_status=Query(default="All"),
+        table=Query(default="customer_feedback"),
+        db: Session = Depends(get_db),
+):
+    """
+    Export table data as an Excel file.
+    Supports filtering by date range, disposition (feedback), and call status.
+    """
+    if table not in EXPORT_TABLES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported table '{table}'. Choose one of: {', '.join(EXPORT_TABLES)}",
+        )
+
+    try:
+        records, sheet_label = query_export_rows(
+            db,
+            table,
+            start=start,
+            end=end,
+            disposition=disposition,
+            call_status=call_status,
+        )
+        output = build_excel_response(records, sheet_label)
+        filename = f"{table}_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        return StreamingResponse(
+            output,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as e:
+        logger.error(f"Download error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @router.get("/customers/{agreement_no}", response_model=CustomerResponse)
 async def get_customer(agreement_no: str, db: Session = Depends(get_db)):
     customer = db.query(Customer).get(agreement_no)
@@ -311,7 +355,11 @@ async def trigger_call(request: CallTriggerRequest, db: Session = Depends(get_db
     smartflo_client = get_smartflo_client()
     call_result = await smartflo_client.initiate_call(
         to_number=request.phone_number,
-        custom_params={"customer_name": request.customer_name, "agreement_no": request.agreement_no},
+        custom_params={
+            "customer_name": request.customer_name,
+            "agreement_no": request.agreement_no,
+            "room_name": room_name,
+        },
     )
 
     if not call_result["success"]:
@@ -320,88 +368,16 @@ async def trigger_call(request: CallTriggerRequest, db: Session = Depends(get_db
         db.commit()
         raise HTTPException(status_code=500, detail="SmartFlo initiation failed")
 
-    return {"success": True, "call_sid": call_result.get("call_sid")}
-
-
-@router.get("/customers/download")
-async def download_data(
-        start=Query(default=""),
-        end=Query(default=""),
-        disposition=Query(default="All"),
-        table=Query(default="customer_feedback"),
-        db: Session = Depends(get_db),
-):
-    """
-    Export table data as an Excel file.
-    Supports filtering by date range and disposition.
-    """
-    from db.models import CustomerFeedback, Conversation
-
-    try:
-        if table == "customer_feedback":
-            query = db.query(CustomerFeedback)
-            if disposition and disposition != "All":
-                query = query.filter(CustomerFeedback.disposition == disposition)
-            if start:
-                try:
-                    start_dt = datetime.strptime(start, "%Y-%m-%d")
-                    query = query.filter(CustomerFeedback.created_at >= start_dt)
-                except ValueError:
-                    pass
-            if end:
-                try:
-                    end_dt = datetime.strptime(end, "%Y-%m-%d")
-                    query = query.filter(CustomerFeedback.created_at <= end_dt)
-                except ValueError:
-                    pass
-            rows = query.all()
-            records = [
-                {col.name: getattr(r, col.name) for col in r.__table__.columns}
-                for r in rows
-            ]
-        elif table == "conversation":
-            query = db.query(Conversation)
-            if start:
-                try:
-                    start_dt = datetime.strptime(start, "%Y-%m-%d")
-                    query = query.filter(Conversation.created_at >= start_dt)
-                except ValueError:
-                    pass
-            if end:
-                try:
-                    end_dt = datetime.strptime(end, "%Y-%m-%d")
-                    query = query.filter(Conversation.created_at <= end_dt)
-                except ValueError:
-                    pass
-            rows = query.all()
-            records = [
-                {col.name: getattr(r, col.name) for col in r.__table__.columns}
-                for r in rows
-            ]
-        else:
-            # Default: export customer list
-            rows = db.query(Customer).all()
-            records = [
-                {col.name: getattr(r, col.name) for col in r.__table__.columns}
-                for r in rows
-            ]
-
-        df = pd.DataFrame(records) if records else pd.DataFrame()
-
-        output = io.BytesIO()
-        with pd.ExcelWriter(output, engine="openpyxl") as writer:
-            df.to_excel(writer, index=False, sheet_name="Data")
-        output.seek(0)
-
-        filename = f"{table}_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-        return StreamingResponse(
-            output,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": f"attachment; filename={filename}"},
+    call_sid = call_result.get("call_sid")
+    if call_sid:
+        upsert_from_call_initiated(
+            call_sid=str(call_sid),
+            customer_number=request.phone_number,
+            did=os.getenv("SMARTFLO_FROM_NUMBER"),
+            custom_identifier=room_name,
         )
-    except Exception as e:
-        logger.error(f"Download error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+
+    return {"success": True, "call_sid": call_sid}
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────

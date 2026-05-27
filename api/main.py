@@ -25,13 +25,16 @@ from api.customer_api import router as customer_router
 # Import auto-dialer router
 from api.auto_dialer import router as auto_dialer_router
 
+# SmartFlo webhook (Tata Tele CDR)
+from api.smartflo_webhook import router as smartflo_webhook_router
+
 # Import Smartflo bridge WebSocket handler
 from smartflow_bridge import smartflo_websocket_endpoint
 from api.feedback_backfill_scheduler import periodic_feedback_backfill
 
 from db.database import engine, Base
-from db.init_db import apply_customer_feedback_schema_patches
-from db.models import Customer, CallMetadata, Conversation, CustomerFeedback  # noqa: F401
+from db.init_db import apply_customer_feedback_schema_patches, apply_telephonic_report_schema_patches
+from db.models import Customer, CallMetadata, Conversation, CustomerFeedback, TelephonicReport  # noqa: F401
 
 
 @asynccontextmanager
@@ -39,6 +42,7 @@ async def lifespan(_app: FastAPI):
     # Create all tables and sequences on startup (no-op if they already exist)
     Base.metadata.create_all(bind=engine)
     apply_customer_feedback_schema_patches(engine)
+    apply_telephonic_report_schema_patches(engine)
     stop_event = asyncio.Event()
     backfill_task = asyncio.create_task(periodic_feedback_backfill(stop_event))
     try:
@@ -55,7 +59,7 @@ app = FastAPI(title="LiveKit Customer Management API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -66,8 +70,17 @@ app.include_router(customer_router, prefix="/api", tags=["customers"])
 # Include auto-dialer routes
 app.include_router(auto_dialer_router, prefix="/api", tags=["auto-dialer"])
 
+# SmartFlo webhook for telephonic_report (configure in Tata Tele portal)
+app.include_router(smartflo_webhook_router, tags=["smartflo"])
+
 # Add WebSocket endpoint for Smartflo bridge
 app.add_websocket_route("/smartflo/stream", smartflo_websocket_endpoint)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
 
 # Serve React frontend build
 frontend_build = project_root / "frontend" / "build"
@@ -97,7 +110,9 @@ else:
                 "list_customers": "/api/customers",
                 "call_context": "/api/calls/context",
                 "trigger_call": "/api/calls/trigger",
-                "smartflo_ws": "/smartflo/stream"
+                "download": "/api/customers/download",
+                "smartflo_ws": "/smartflo/stream",
+                "smartflo_webhook": "/smartflo/webhook",
             }
         }
 

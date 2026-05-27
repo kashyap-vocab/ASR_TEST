@@ -12,7 +12,7 @@ export default function DateRangePicker({ dateRange, setDateRange, compact = fal
     <div className={`bg-white rounded-2xl border border-gray-200 p-4 shadow-sm ${compact ? 'border-none p-0 shadow-none' : ''}`}>
       {!compact && (
         <p className="text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-3">
-          Filter by Upload Date
+          Filter Export Date Range (IST)
         </p>
       )}
       
