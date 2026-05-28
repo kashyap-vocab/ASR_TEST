@@ -288,13 +288,20 @@ def _persist_feedback_to_db_sync(call_id: str, agreement_no: Optional[str] = Non
                 payment.get("fe_online_payment_to") or data.get("fe_online_payment_to")
             )
             feedback.fe_cash_receipt_provided = (
-                payment.get("fe_cash_receipt_provided") or data.get("fe_cash_receipt_provided")
+                payment.get("fe_cash_receipt_provided") is True
+                if "fe_cash_receipt_provided" in payment
+                else data.get("fe_cash_receipt_provided") is True
             )
 
             # Survey outcome
             feedback.campaign_name = "PL"
             feedback.callback_date = data.get("callback_date")
             feedback.callback_time = data.get("callback_time")
+            if data.get("disposition") == "Call Back" and feedback.callback_date and feedback.callback_time:
+                feedback.callback_status = data.get("callback_status") or "scheduled"
+            elif data.get("disposition") != "Call Back":
+                feedback.callback_status = None
+                feedback.callback_dialed_at = None
             feedback.started_at = started_at
             feedback.conversation_id = data.get("smartflow_call_id")
             if not feedback.conversation_id and customer_phone:

@@ -22,6 +22,20 @@ from db.models import (  # noqa: F401
 load_dotenv()
 
 
+def apply_customer_data_schema_patches(eng=None) -> None:
+    """Add customer_data columns missing on legacy Postgres tables (idempotent)."""
+    bind = eng or engine
+    if bind.dialect.name != "postgresql":
+        return
+    with bind.begin() as conn:
+        conn.execute(
+            text("ALTER TABLE customer_data ADD COLUMN IF NOT EXISTS emi TEXT")
+        )
+        conn.execute(
+            text("ALTER TABLE customer_data ADD COLUMN IF NOT EXISTS payment_amount TEXT")
+        )
+
+
 def apply_customer_feedback_schema_patches(eng=None) -> None:
     """
     Align legacy Postgres customer_feedback tables with the ORM (idempotent).
@@ -63,6 +77,46 @@ def apply_customer_feedback_schema_patches(eng=None) -> None:
         )
         conn.execute(
             text(
+                "ALTER TABLE customer_feedback ADD COLUMN IF NOT EXISTS callback_date DATE"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE customer_feedback ADD COLUMN IF NOT EXISTS callback_time TIME"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE customer_feedback ADD COLUMN IF NOT EXISTS "
+                "callback_status VARCHAR(20)"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE customer_feedback ADD COLUMN IF NOT EXISTS "
+                "callback_dialed_at TIMESTAMPTZ"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS idx_feedback_callback_status "
+                "ON customer_feedback (callback_status)"
+            )
+        )
+        conn.execute(
+            text(
+                """
+                UPDATE customer_feedback
+                SET callback_status = 'scheduled'
+                WHERE disposition = 'Call Back'
+                  AND callback_date IS NOT NULL
+                  AND callback_time IS NOT NULL
+                  AND (callback_status IS NULL OR callback_status = '')
+                """
+            )
+        )
+        conn.execute(
+            text(
                 """
                 ALTER TABLE customer_feedback
                   ALTER COLUMN customer_phone TYPE VARCHAR(32),
@@ -79,6 +133,7 @@ def apply_telephonic_report_schema_patches(eng=None) -> None:
     """
     Dedupe telephonic_report rows and enforce unique call_id (idempotent).
 
+    Duplicate rows (same call_id) are removed, keeping the row with the highest id.
     SQLAlchemy create_all() does not add unique constraints to existing tables.
     """
     bind = eng or engine
@@ -112,6 +167,7 @@ def init_db() -> None:
     print("Creating database tables...")
     try:
         Base.metadata.create_all(bind=engine)
+        apply_customer_data_schema_patches(engine)
         apply_customer_feedback_schema_patches(engine)
         apply_telephonic_report_schema_patches(engine)
         print("Database tables created successfully.")

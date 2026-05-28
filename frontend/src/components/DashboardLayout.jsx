@@ -1,6 +1,7 @@
 import { useRef, useState, useEffect, useCallback } from 'react';
 import Sidebar from './Sidebar';
 import CustomerTable from './CustomerTable';
+import CallbackQueue from './CallbackQueue';
 
 // How often (ms) to poll the backend for status updates on active calls
 const POLL_INTERVAL_MS = 4000;
@@ -20,6 +21,7 @@ export default function DashboardLayout({
   API_BASE,
 }) {
   const [isRunning, setIsRunning] = useState(false);
+  const [activeTab, setActiveTab] = useState('customers');
   const eventSourceRef = useRef(null);
   const pollTimerRef   = useRef(null);
 
@@ -225,42 +227,74 @@ export default function DashboardLayout({
         <main className="flex-1 flex flex-col overflow-hidden p-8 bg-[#fcfcfc]">
           <div className="flex items-end justify-between mb-8 shrink-0">
             <div>
-              <h2 className="text-2xl font-extrabold text-gray-900 tracking-tight">Customer Outreach</h2>
+              <div className="flex gap-2 mb-3">
+                <button
+                  onClick={() => setActiveTab('customers')}
+                  className={`px-4 py-2 rounded-xl text-sm font-bold transition ${
+                    activeTab === 'customers'
+                      ? 'bg-gray-900 text-white'
+                      : 'bg-white text-gray-500 border border-gray-200 hover:border-gray-400'
+                  }`}
+                >
+                  Customers
+                </button>
+                <button
+                  onClick={() => setActiveTab('callbacks')}
+                  className={`px-4 py-2 rounded-xl text-sm font-bold transition ${
+                    activeTab === 'callbacks'
+                      ? 'bg-gray-900 text-white'
+                      : 'bg-white text-gray-500 border border-gray-200 hover:border-gray-400'
+                  }`}
+                >
+                  Callbacks
+                </button>
+              </div>
+              <h2 className="text-2xl font-extrabold text-gray-900 tracking-tight">
+                {activeTab === 'customers' ? 'Customer Outreach' : 'Scheduled Callbacks'}
+              </h2>
               <p className="text-sm text-gray-500 font-medium mt-1">
-                {isRunning ? (
-                  <span className="flex items-center gap-2 text-blue-600">
-                    <span className="w-2 h-2 rounded-full bg-blue-600 animate-ping" />
-                    Auto-dialer is currently processing queue...
-                  </span>
+                {activeTab === 'customers' ? (
+                  isRunning ? (
+                    <span className="flex items-center gap-2 text-blue-600">
+                      <span className="w-2 h-2 rounded-full bg-blue-600 animate-ping" />
+                      Auto-dialer is currently processing queue...
+                    </span>
+                  ) : (
+                    'Manage individual calls or start automated sequences.'
+                  )
                 ) : (
-                  "Manage individual calls or start automated sequences."
+                  'Due callbacks are dialed automatically. You can also dial or cancel manually.'
                 )}
               </p>
             </div>
 
-            {/* Start / Stop Toggle */}
-            {!isRunning ? (
-              <button
-                onClick={startAutoDialer}
-                className="group flex items-center gap-2.5 px-6 py-3 rounded-2xl bg-gray-900 text-white font-bold text-sm hover:bg-gray-800 transition-all active:scale-95 shadow-xl shadow-gray-200"
-              >
-                <span className="text-xs group-hover:translate-x-0.5 transition-transform">▶</span>
-                Start Auto-Dialer
-              </button>
-            ) : (
-              <button
-                onClick={stopAutoDialer}
-                className="flex items-center gap-2.5 px-6 py-3 rounded-2xl bg-red-600 text-white font-bold text-sm hover:bg-red-700 transition-all active:scale-95 shadow-xl shadow-red-100"
-              >
-                <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
-                Stop Dialer
-              </button>
+            {activeTab === 'customers' && (
+              !isRunning ? (
+                <button
+                  onClick={startAutoDialer}
+                  className="group flex items-center gap-2.5 px-6 py-3 rounded-2xl bg-gray-900 text-white font-bold text-sm hover:bg-gray-800 transition-all active:scale-95 shadow-xl shadow-gray-200"
+                >
+                  <span className="text-xs group-hover:translate-x-0.5 transition-transform">▶</span>
+                  Start Auto-Dialer
+                </button>
+              ) : (
+                <button
+                  onClick={stopAutoDialer}
+                  className="flex items-center gap-2.5 px-6 py-3 rounded-2xl bg-red-600 text-white font-bold text-sm hover:bg-red-700 transition-all active:scale-95 shadow-xl shadow-red-100"
+                >
+                  <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
+                  Stop Dialer
+                </button>
+              )
             )}
           </div>
 
-          {/* Customer Table Component */}
           <div className="flex-1 overflow-hidden">
-            <CustomerTable customers={customers} onAction={handleManualCall} />
+            {activeTab === 'customers' ? (
+              <CustomerTable customers={customers} onAction={handleManualCall} />
+            ) : (
+              <CallbackQueue API_BASE={API_BASE} />
+            )}
           </div>
         </main>
       </div>

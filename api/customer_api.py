@@ -42,6 +42,7 @@ class CustomerResponse(BaseModel):
     zcm_name: Optional[str] = None
     customer_name: str
     contact_number: str
+    emi: Optional[str] = None
     state: Optional[str] = None
     area: Optional[str] = None
     dealer_name: Optional[str] = None
@@ -52,6 +53,7 @@ class CustomerResponse(BaseModel):
     settlement_done: Optional[bool] = None
     receipt_date: Optional[date] = None
     deposition_date: Optional[date] = None
+    payment_amount: Optional[str] = None
     uploaded_at: datetime
     updated_at: datetime
     # Joined from CallMetadata — defaults to "pending" when no call record exists
@@ -95,10 +97,12 @@ async def upload_excel(file: UploadFile = File(...), db: Session = Depends(get_d
             "NCM Name": "ncm_name", "Agecy Code": "agency_code", "Agency Name": "agency_name",
             "ROLL": "roll", "AM NAME": "am_name", "RCM NAME": "rcm_name", "ZCM NAME": "zcm_name",
             "Customer Name": "customer_name", "Contact Number": "contact_number",
-            "State": "state", "Area": "area", "Dealer Name": "dealer_name",
+            "EMI": "emi", "State": "state", "Area": "area", "Dealer Name": "dealer_name",
             "Asset": "asset", "Registration no": "registration_no", "Repo Status": "repo_status",
             "Repo Intimation Date": "repo_intimation_date", "Settlement Done or not": "settlement_done",
             "Reciept Date": "receipt_date", "Deposition Date": "deposition_date",
+            "Payment Amt.": "payment_amount", "Payment Amt": "payment_amount",
+            "Payment Amount": "payment_amount",
         }
         df = df.rename(columns=column_mapping)
         df = df.fillna("")
@@ -125,6 +129,7 @@ async def upload_excel(file: UploadFile = File(...), db: Session = Depends(get_d
                 zcm_name=_to_str(row.get("zcm_name")),
                 customer_name=str(row["customer_name"]).strip(),
                 contact_number=normalize_phone(str(row["contact_number"])),
+                emi=_to_str(row.get("emi")),
                 state=_to_str(row.get("state")),
                 area=_to_str(row.get("area")),
                 dealer_name=_to_str(row.get("dealer_name")),
@@ -135,6 +140,7 @@ async def upload_excel(file: UploadFile = File(...), db: Session = Depends(get_d
                 settlement_done=_to_bool(row.get("settlement_done")),
                 receipt_date=_to_date(row.get("receipt_date")),
                 deposition_date=_to_date(row.get("deposition_date")),
+                payment_amount=_to_str(row.get("payment_amount")),
             )
             db.merge(customer_obj)
             processed += 1

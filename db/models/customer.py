@@ -4,7 +4,7 @@ Customer ORM model.
 Maps to: CUSTOMER_TABLE
 Primary key: agreement_no (business key from the loan agreement)
 """
-from sqlalchemy import Column, BigInteger, String, Boolean, Date, DateTime, Index, Sequence
+from sqlalchemy import Column, BigInteger, String, Boolean, Date, DateTime, Index, Sequence, Text
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -42,6 +42,7 @@ class Customer(Base):
     # Customer identity
     customer_name = Column(String(150), nullable=False)
     contact_number = Column(String(20), nullable=False)
+    emi = Column(Text)
     state = Column(String(50))
     area = Column(String(100))
 
@@ -56,6 +57,7 @@ class Customer(Base):
     settlement_done = Column(Boolean)
     receipt_date = Column(Date)
     deposition_date = Column(Date)
+    payment_amount = Column(Text)
 
     # Audit timestamps
     uploaded_at = Column(

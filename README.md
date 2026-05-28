@@ -59,11 +59,15 @@ flowchart LR
 | `agent/survey_agent.py` | `SurveyAssistant` — prompts, tools, feedback session keys |
 | `agent/priya_tts.py` | Priya HTTP TTS plugin |
 | `agent/db_storage.py` | In-memory `feedback_sessions` + DB flush |
+| `agent/callback_schedule.py` | Hindi/Hinglish callback time parser (IST) |
 | `agent/metrics.py` | Per-turn latency / cost summaries |
 | `agent/latency_fillers.py` | Optional Hindi backchannels while LLM/TTS runs |
 | `api/main.py` | FastAPI app: `/api/*`, WebSocket, React static |
 | `api/customer_api.py` | Customers, calls, LiveKit room creation |
 | `api/auto_dialer.py` | Batch outbound dispatch |
+| `api/callback_scheduler.py` | Scheduled callback auto-dial |
+| `api/callback_api.py` | Callback queue REST API |
+| `api/outbound_calls.py` | Shared LiveKit + SmartFlo outbound helper |
 | `smart-flo/smartflow_bridge.py` | SmartFlo ↔ LiveKit bridge |
 | `frontend/` | React dashboard (build output served by API) |
 | `db/` | Models, migrations helpers, `DATABASE_URL` |
@@ -182,6 +186,17 @@ After an **assistant** chat turn finishes playing (debounced TTS idle), if the u
 | `SMARTFLO_API_KEY`, `SMARTFLO_API_URL`, `SMARTFLO_FROM_NUMBER`, … | Outbound click-to-call |
 | `ENABLE_LLM_FEEDBACK_BACKFILL`, `LLM_FEEDBACK_BACKFILL_INTERVAL_SECONDS` | Scheduled DB backfill |
 
+### Callback scheduler
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `ENABLE_CALLBACK_SCHEDULER` | `true` | Auto-dial due callbacks |
+| `CALLBACK_SCHEDULER_INTERVAL_SECONDS` | `60` | How often to check for due callbacks |
+| `CALLBACK_SCHEDULER_MAX_CONCURRENT` | `2` | Max parallel callback dials |
+| `UVICORN_WORKERS` | `1` | API worker count (prefer 1 for scheduler) |
+
+See **[docs/CALLBACK.md](docs/CALLBACK.md)** for the full callback flow (capture → DB → auto/manual dial).
+
 ---
 
 ## Survey agent behaviour (prompt summary)
@@ -265,5 +280,6 @@ Internal LTFS / project-specific — add your license file if this repository is
 
 ## See also
 
+- **[Callback scheduling & auto-dial](docs/CALLBACK.md)** — capture on live calls, DB fields, scheduler, manual dial, API
 - [LiveKit Agents](https://docs.livekit.io/agents/)
 - LiveKit Python SDK and plugins versions are pinned in `requirements.txt` (e.g. `livekit-agents==1.4.5`).

@@ -22,6 +22,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from agent.callback_schedule import (
+    default_vague_callback,
+    extract_callback_phrase_from_transcript,
+    infer_callback_schedule,
+)
 from db.database import SessionLocal
 from db.models import Conversation, CustomerFeedback
 from db.telephonic_report_storage import lookup_smartflo_call_id
@@ -162,29 +167,34 @@ def _timestamps_from_turns(
     return _to_ist(turns[0].created_at), _to_ist(turns[-1].created_at)
 
 
-def _apply_callback_fields_ist(
-    feedback: CustomerFeedback, disposition: str, sub_disposition: str | None
+def _apply_callback_fields_from_transcript(
+    feedback: CustomerFeedback,
+    disposition: str,
+    sub_disposition: str | None,
+    transcript: str,
+    reference: datetime | None,
 ) -> None:
     """
-    Match live `survey_agent.store_callback_requested`: when the outcome is a
-    scheduled callback, persist callback_date and callback_time as the current
-    Asia/Kolkata instant (the moment the callback request is recorded), not a
-    slot parsed from the transcript.
-
-    Backfill uses “now” at classification time because the transcript does not
-    carry a reliable separate event timestamp for when the customer asked to be
-    called back.
-
-    If sub_disposition is not 'Scheduled Call Back', clear both fields so a
-    prior backfill or other source cannot leave stale callback metadata.
+    Infer callback_date/time from transcript phrases (matches live agent parser).
+    Falls back to ~2 hours after the call reference when disposition is Call Back
+    but no phrase can be parsed.
     """
-    if disposition == "Call Back" and sub_disposition == "Scheduled Call Back":
-        now_ist = datetime.now(IST)
-        feedback.callback_date = now_ist.date()
-        feedback.callback_time = now_ist.time().replace(microsecond=0)
-    else:
+    if disposition != "Call Back" or sub_disposition != "Scheduled Call Back":
         feedback.callback_date = None
         feedback.callback_time = None
+        feedback.callback_status = None
+        return
+
+    ref = reference or datetime.now(IST)
+    phrase = extract_callback_phrase_from_transcript(transcript)
+    parsed = infer_callback_schedule(phrase, reference=ref) if phrase else None
+    if parsed is None:
+        parsed = default_vague_callback(reference=ref)
+
+    cb_date, cb_time = parsed
+    feedback.callback_date = cb_date
+    feedback.callback_time = cb_time
+    feedback.callback_status = "scheduled"
 
 
 def _finalize_remark(
@@ -473,7 +483,13 @@ def run_backfill_once() -> dict[str, int]:
                 normalized_by_validator,
             )
             feedback.campaign_name = "PL"
-            _apply_callback_fields_ist(feedback, disposition, sub_disp)
+            _apply_callback_fields_from_transcript(
+                feedback,
+                disposition,
+                sub_disp,
+                transcript,
+                call_timestamp or started_at,
+            )
             feedback.conversation_json = [
                 {"role": "user", "text": t.customer_transcript}
                 if t.customer_transcript

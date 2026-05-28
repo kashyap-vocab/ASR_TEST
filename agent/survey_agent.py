@@ -2,9 +2,13 @@ import asyncio
 import os
 import re
 from collections.abc import AsyncGenerator, AsyncIterable
-from datetime import date, datetime
+from datetime import date, datetime, time
 from zoneinfo import ZoneInfo
 
+from agent.callback_schedule import (
+    default_vague_callback,
+    infer_callback_schedule,
+)
 from livekit import rtc
 from livekit.agents import Agent, function_tool
 from livekit.agents.beta.tools import EndCallTool
@@ -47,6 +51,27 @@ def _normalize_fe_mobile_10(raw: str | None) -> str | None:
             continue
         break
     return d if len(d) == 10 else None
+
+
+def _parse_callback_date(value: str) -> date | None:
+    text = str(value).strip()
+    for fmt in ("%d-%m-%Y", "%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_callback_time(value: str) -> time | None:
+    text = str(value).strip()
+    for fmt in ("%H:%M", "%H:%M:%S"):
+        try:
+            parsed = datetime.strptime(text, fmt).time()
+            return parsed.replace(microsecond=0)
+        except ValueError:
+            continue
+    return None
 
 
 async def _guarded_text_for_sarvam_hi(text: AsyncIterable[str]) -> AsyncGenerator[str, None]:
@@ -103,10 +128,12 @@ class SurveyAssistant(Agent):
             on_tool_called=_on_end_call_invoked,
         )
 
-        today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+        today = now_ist.date()
         year = today.year
         month = today.month
         dmy = today.strftime("%d-%m-%Y")
+        ist_time = now_ist.strftime("%H:%M")
         this_month_label = date(today.year, today.month, 1).strftime("%B %Y")
         if today.month == 1:
             prev_y, prev_m = today.year - 1, 12
@@ -301,14 +328,24 @@ When the conversation is ending (after confirmation, sensitive situation, or ref
 Do NOT yourself speak the check-in line "क्या आप मुझे सुन पा रहे हैं?" — the phone system may play it automatically if the caller gives no reply; stay silent and wait.
 
 📞 CALLBACK RULE (MANDATORY)
-If the customer asks you to call later / callback (for example: "बाद में कॉल करना", "कॉल बैक करना"), you MUST collect BOTH callback date and callback time.
-If either date or time is missing/unclear, ask a follow-up question for only the missing part.
-Do not proceed until both are clearly confirmed.
-After both are confirmed, call store_callback_schedule(date, time) using:
+If the customer asks to call later / callback (e.g. "बाद में कॉल करना", "कॉल बैक करना", "adhe ghante ke baad call kijiye", "kal isi time pe call kijiye", "shaam ko call karna"):
 
-* date in dd-mm-yyyy format
-* time in HH:MM (24-hour) format
-  If the customer refuses to provide schedule details after 2 attempts, call store_callback_requested(True) as fallback.
+Reference clock (IST): today {dmy}, current time {ist_time}.
+
+SMART INFERENCE — do NOT ask for date and time separately when they already gave a usable hint:
+* Relative delay: "adhe/aadhe ghante baad" → +30 min; "ek ghante baad" → +1 hr; "do ghante baad" → +2 hr; "thodi der baad" → +15 min.
+* Day + part of day: "kal subah" → tomorrow ~10:00; "kal dopahar" → tomorrow ~14:00; "kal shaam" → tomorrow ~18:00; "aaj shaam" → today ~18:00 if still ahead, else tomorrow ~18:00.
+* Clock time: "kal 3 baje" → tomorrow 15:00; "shaam 5 baje" → today 17:00 if still ahead, else tomorrow 17:00.
+* Same time tomorrow: "kal isi time pe" / "same time kal" → tomorrow at {ist_time}.
+* If a computed time already passed today, roll to the next sensible slot (usually tomorrow same clock time or next day part they implied).
+
+Flow:
+1. Pass the customer's exact words to store_callback_from_phrase(phrase) — the server computes the schedule.
+2. Confirm once in natural Hindi (words only, not dd-mm-yyyy): e.g. "Theek hai, main aapko kal dopahar do baje call karungi."
+3. If store_callback_from_phrase fails, use store_callback_schedule(date, time) only when you already have dd-mm-yyyy and HH:MM.
+4. Thank politely and call end_call() — do not continue the survey.
+
+Only ask ONE brief follow-up if the request is truly vague with no time hint at all (e.g. only "baad mein call karna"). If still unclear after 2 attempts, call store_callback_requested(True) — it schedules ~2 hours later automatically.
 
             """.strip() + name_hint,
             tools=end_call_tool.tools,
@@ -514,24 +551,83 @@ After both are confirmed, call store_callback_schedule(date, time) using:
         print(f"🔍 [DEBUG] Feedback session after complete_survey: {session}")
         return f"Survey completed, confirmed={confirmed}. Now call end_call() to end the call."
 
+    def _store_callback_disposition(self, cb_date: date, cb_time: time) -> None:
+        self._store("disposition", "Call Back")
+        self._store("sub_disposition", "Scheduled Call Back")
+        self._store("sub_sub_disposition", "Scheduled Call Back")
+        self._store("call_connectivity", "connected")
+        self._store("callback_date", cb_date)
+        self._store("callback_time", cb_time)
+        self._store("callback_status", "scheduled")
+
+    @function_tool()
+    async def store_callback_from_phrase(self, phrase: str) -> str:
+        """
+        Store callback schedule by parsing the customer's exact Hindi/Hinglish words.
+        Prefer this when they say things like adhe ghante baad, kal 3 baje, kal isi time pe.
+
+        Args:
+            phrase: Customer's callback request verbatim (Hindi, Hinglish, or English).
+        """
+        now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+        parsed = infer_callback_schedule(phrase, reference=now_ist)
+        if parsed is None:
+            return (
+                f"Could not parse schedule from phrase={phrase!r}. "
+                "Try store_callback_schedule(date, time) if you can compute dd-mm-yyyy and HH:MM, "
+                "or store_callback_requested(True) if still vague."
+            )
+
+        cb_date, cb_time = parsed
+        self._store_callback_disposition(cb_date, cb_time)
+        return (
+            f"Stored callback schedule: {cb_date.strftime('%d-%m-%Y')} at "
+            f"{cb_time.strftime('%H:%M')} IST from phrase. Confirm this time to the customer in Hindi, "
+            f"then call end_call()."
+        )
+
+    @function_tool()
+    async def store_callback_schedule(self, date: str, time: str) -> str:
+        """
+        Store inferred or confirmed callback schedule in IST.
+        Call after you estimate date/time from relative phrases (e.g. adhe ghante baad, kal 3 baje)
+        or when the customer gave an explicit schedule — do not re-ask if you could infer it.
+
+        Args:
+            date: Callback date in dd-mm-yyyy format (IST calendar date).
+            time: Callback time in HH:MM 24-hour format (IST).
+        """
+        cb_date = _parse_callback_date(date)
+        cb_time = _parse_callback_time(time)
+        if cb_date is None or cb_time is None:
+            return (
+                f"Invalid schedule — could not parse date={date!r} time={time!r}. "
+                "Recompute as dd-mm-yyyy and HH:MM (24h) IST from what the customer said, "
+                "or call store_callback_requested(True) if still unknown."
+            )
+
+        self._store_callback_disposition(cb_date, cb_time)
+        return (
+            f"Stored callback schedule: {cb_date.strftime('%d-%m-%Y')} at "
+            f"{cb_time.strftime('%H:%M')} IST. Confirm this time to the customer in Hindi, "
+            f"then call end_call()."
+        )
+
     @function_tool()
     async def store_callback_requested(self, requested: bool = True) -> str:
         """
-        Store callback request marker and capture callback date/time in IST.
+        Fallback when the customer wants a callback but no schedule could be inferred or confirmed.
         Args:
-            requested: True when customer asks for callback/later call.
+            requested: True when customer asks for callback/later call without a usable time hint.
         """
         if not requested:
             return "No callback captured."
 
         now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
-        self._store("disposition", "Call Back")
-        self._store("sub_disposition", "Scheduled Call Back")
-        self._store("sub_sub_disposition", "Scheduled Call Back")
-        self._store("call_connectivity", "connected")
-        self._store("callback_date", now_ist.date())
-        self._store("callback_time", now_ist.time().replace(microsecond=0))
+        cb_date, cb_time = default_vague_callback(reference=now_ist)
+        self._store_callback_disposition(cb_date, cb_time)
         return (
-            f"Stored callback_date={now_ist.strftime('%Y-%m-%d')} and "
-            f"callback_time={now_ist.strftime('%H:%M:%S')} in IST."
+            f"Stored default callback schedule: {cb_date.strftime('%d-%m-%Y')} at "
+            f"{cb_time.strftime('%H:%M')} IST (~2 hours later). "
+            "Tell the customer you will call back in about two hours, then call end_call()."
         )

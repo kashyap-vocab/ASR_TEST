@@ -85,6 +85,8 @@ class CustomerFeedback(Base):
     campaign_name = Column(String(100), default="PL")
     callback_date = Column(Date)
     callback_time = Column(Time)
+    callback_status = Column(String(20), index=True)
+    callback_dialed_at = Column(DateTime(timezone=True))
 
     started_at = Column(DateTime(timezone=True))
     created_at = Column(

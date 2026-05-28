@@ -2,6 +2,7 @@
 Main API server combining customer management API, Smartflo bridge,
 and serves the built React frontend.
 """
+import os
 import sys
 from pathlib import Path
 
@@ -25,6 +26,10 @@ from api.customer_api import router as customer_router
 # Import auto-dialer router
 from api.auto_dialer import router as auto_dialer_router
 
+# Callback queue + scheduler
+from api.callback_api import router as callback_router
+from api.callback_scheduler import periodic_callback_scheduler
+
 # SmartFlo webhook (Tata Tele CDR)
 from api.smartflo_webhook import router as smartflo_webhook_router
 
@@ -33,7 +38,11 @@ from smartflow_bridge import smartflo_websocket_endpoint
 from api.feedback_backfill_scheduler import periodic_feedback_backfill
 
 from db.database import engine, Base
-from db.init_db import apply_customer_feedback_schema_patches, apply_telephonic_report_schema_patches
+from db.init_db import (
+    apply_customer_data_schema_patches,
+    apply_customer_feedback_schema_patches,
+    apply_telephonic_report_schema_patches,
+)
 from db.models import Customer, CallMetadata, Conversation, CustomerFeedback, TelephonicReport  # noqa: F401
 
 
@@ -41,15 +50,17 @@ from db.models import Customer, CallMetadata, Conversation, CustomerFeedback, Te
 async def lifespan(_app: FastAPI):
     # Create all tables and sequences on startup (no-op if they already exist)
     Base.metadata.create_all(bind=engine)
+    apply_customer_data_schema_patches(engine)
     apply_customer_feedback_schema_patches(engine)
     apply_telephonic_report_schema_patches(engine)
     stop_event = asyncio.Event()
     backfill_task = asyncio.create_task(periodic_feedback_backfill(stop_event))
+    callback_task = asyncio.create_task(periodic_callback_scheduler(stop_event))
     try:
         yield
     finally:
         stop_event.set()
-        await asyncio.gather(backfill_task, return_exceptions=True)
+        await asyncio.gather(backfill_task, callback_task, return_exceptions=True)
 
 
 # Create main app
@@ -69,6 +80,9 @@ app.include_router(customer_router, prefix="/api", tags=["customers"])
 
 # Include auto-dialer routes
 app.include_router(auto_dialer_router, prefix="/api", tags=["auto-dialer"])
+
+# Callback queue routes
+app.include_router(callback_router, prefix="/api", tags=["callbacks"])
 
 # SmartFlo webhook for telephonic_report (configure in Tata Tele portal)
 app.include_router(smartflo_webhook_router, tags=["smartflo"])
@@ -118,11 +132,15 @@ else:
 
 
 if __name__ == "__main__":
+    # Default to 1 worker: lifespan runs the callback scheduler in-process.
+    # With workers>1, Postgres advisory locks + row-level SKIP LOCKED still prevent
+    # duplicate dials, but use 1 worker unless you need horizontal HTTP scaling.
+    workers = int(os.getenv("UVICORN_WORKERS", "1"))
     uvicorn.run(
         "api.main:app",
         host="0.0.0.0",
         port=8000,
-        workers=5,
+        workers=workers,
         log_level="info",
         access_log=False,
         limit_concurrency=50,

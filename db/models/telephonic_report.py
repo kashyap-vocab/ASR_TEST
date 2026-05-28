@@ -25,7 +25,7 @@ class TelephonicReport(Base):
     call_status = Column(String(50))
     call_id = Column(String(64), unique=True, index=True)
     report_time = Column(DateTime(timezone=True))
-    customer_number = Column(String(32), index=True)
+    customer_number = Column(String(32))
     did = Column(String(32))
     hangup_cause = Column(String(100))
     call_start_time = Column(DateTime(timezone=True))

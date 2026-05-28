@@ -327,7 +327,7 @@ def upsert_from_call_initiated(
     return upsert_telephonic_report(fields)
 
 
-def merge_cdr_record(record: Mapping[str, Any]) -> TelephonicReport | None:
+def merge_cdr_record(record: Mapping[str, Any] | str) -> TelephonicReport | None:
     if not record:
         return None
     if isinstance(record, str):

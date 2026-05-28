@@ -79,7 +79,10 @@ _gemini_llm_stop_patch_applied = False
 
 
 def _patch_google_llm_allow_empty_finish_stop() -> None:
-    """Gemini sometimes ends with STOP and no streamed parts → plugin raises; common after EndCall."""
+    """Gemini sometimes ends with STOP and no streamed parts → plugin raises; common after EndCall.
+
+    Tested with livekit-plugins-google==1.4.5 (monkey-patches LLMStream._run).
+    """
 
     global _gemini_llm_stop_patch_applied
     if _gemini_llm_stop_patch_applied:
@@ -89,6 +92,22 @@ def _patch_google_llm_allow_empty_finish_stop() -> None:
     try:
         from livekit.plugins.google import llm as _gllm
     except ImportError:
+        return
+
+    try:
+        import importlib.metadata as _im
+
+        _plugin_ver = _im.version("livekit-plugins-google")
+    except Exception:
+        _plugin_ver = "unknown"
+    logger.debug("livekit-plugins-google version: %s", _plugin_ver)
+
+    if not hasattr(_gllm, "LLMStream") or not hasattr(_gllm.LLMStream, "_run"):
+        logger.debug(
+            "Skipping Gemini empty STOP patch: LLMStream._run not found "
+            "(livekit-plugins-google %s)",
+            _plugin_ver,
+        )
         return
 
     _orig_run = _gllm.LLMStream._run
@@ -366,13 +385,21 @@ async def my_agent(ctx: agents.JobContext):
     # until the plugin exposes this (see livekit/agents#5268). Optional override: seconds, or 0.
     _sarvam_pool_max_dur = (os.getenv("SARVAM_WS_POOL_MAX_DURATION_S") or "0").strip()
     try:
-        _sarvam_tts._pool._max_session_duration = float(_sarvam_pool_max_dur)
+        _pool_duration = float(_sarvam_pool_max_dur)
     except ValueError:
         logger.warning(
             "Invalid SARVAM_WS_POOL_MAX_DURATION_S=%r — using 0 (no WebSocket reuse)",
             _sarvam_pool_max_dur,
         )
-        _sarvam_tts._pool._max_session_duration = 0.0
+        _pool_duration = 0.0
+    try:
+        _sarvam_tts._pool._max_session_duration = _pool_duration
+    except AttributeError:
+        logger.warning(
+            "Sarvam TTS plugin internals changed; cannot set _pool._max_session_duration "
+            "on %r — skipping pool duration override",
+            _sarvam_tts,
+        )
     session_tts = _sarvam_tts
     tracker = MetricsTracker(tts_provider=_sarvam_tts.provider)
 
