@@ -202,8 +202,10 @@ def _persist_feedback_to_db_sync(call_id: str, agreement_no: Optional[str] = Non
                 call.call_status = final_status
                 call.updated_at = datetime.now(ZoneInfo("Asia/Kolkata"))
                 if started_at:
-                    elapsed = (datetime.now(ZoneInfo("Asia/Kolkata")) - started_at).seconds
-                    call.call_duration = elapsed
+                    elapsed = int(
+                        (datetime.now(ZoneInfo("Asia/Kolkata")) - started_at).total_seconds()
+                    )
+                    call.call_duration = max(0, elapsed)
                 db.commit()
         except Exception as e:
             logger.error(f"Error finalizing call_metadata for {call_id}: {e}")
@@ -279,13 +281,34 @@ def _persist_feedback_to_db_sync(call_id: str, agreement_no: Optional[str] = Non
             feedback.field_executive_contact = (
                 payment.get("field_executive_contact") or data.get("field_executive_contact")
             )
+            feedback.fe_payment_channel = (
+                payment.get("fe_payment_channel") or data.get("fe_payment_channel")
+            )
+            feedback.fe_online_payment_to = (
+                payment.get("fe_online_payment_to") or data.get("fe_online_payment_to")
+            )
+            feedback.fe_cash_receipt_provided = (
+                payment.get("fe_cash_receipt_provided") is True
+                if "fe_cash_receipt_provided" in payment
+                else data.get("fe_cash_receipt_provided") is True
+            )
 
             # Survey outcome
             feedback.campaign_name = "PL"
             feedback.callback_date = data.get("callback_date")
             feedback.callback_time = data.get("callback_time")
+            if data.get("disposition") == "Call Back" and feedback.callback_date and feedback.callback_time:
+                feedback.callback_status = data.get("callback_status") or "scheduled"
+            elif data.get("disposition") != "Call Back":
+                feedback.callback_status = None
+                feedback.callback_dialed_at = None
             feedback.started_at = started_at
             feedback.conversation_id = data.get("smartflow_call_id")
+            if not feedback.conversation_id and customer_phone:
+                from db.telephonic_report_storage import lookup_smartflo_call_id
+
+                feedback.conversation_id = lookup_smartflo_call_id(customer_phone)
+
             feedback.call_timestamp = datetime.now(ZoneInfo("Asia/Kolkata"))
 
             db.commit()

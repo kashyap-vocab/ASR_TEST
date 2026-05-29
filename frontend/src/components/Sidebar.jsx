@@ -6,7 +6,8 @@ export default function Sidebar({
   setDateRange, 
   filters, 
   setFilters, 
-  onDownload 
+  onDownload,
+  downloading = false,
 }) {
   return (
     <aside className="w-72 shrink-0 bg-white border-r border-gray-100 flex flex-col h-full overflow-y-auto scrollbar-thin">
@@ -43,6 +44,7 @@ export default function Sidebar({
           filters={filters}
           setFilters={setFilters}
           onDownload={onDownload}
+          downloading={downloading}
           compact
         />
       </div>

@@ -42,19 +42,23 @@ RUN touch /app/agent/__init__.py
 RUN printf '#!/usr/bin/env python\nimport sys\nimport os\n\nos.chdir("/app")\nsys.path.insert(0, "/app")\n\nif __name__ == "__main__":\n   # Default: run the agent\n    from livekit import agents\n    from agent.web_rtc_server import server\n    print("🚀 Starting agent...")\n    agents.cli.run_app(server)\n' > /app/start_agent.py && \
     chmod +x /app/start_agent.py
 
-# Delete ONLY the .py files that have been compiled to .so (to protect IP)
+# Delete ONLY the .py sources that ship as compiled extensions (.so). Python loads the .so —
+# edits to *.py below do nothing at runtime until the image is rebuilt (no bind mount overrides).
 RUN rm -f /app/agent/db_storage.py \
     /app/agent/metrics.py \
     /app/agent/survey_agent.py \
     /app/agent/web_rtc_server.py \
     /app/api/customer_api.py \
     /app/api/smartflo_client.py \
+    /app/api/smartflo_webhook.py \
     /app/db/database.py \
     /app/db/models/customer.py \
     /app/db/models/call_metadata.py \
     /app/db/models/conversation.py \
     /app/db/models/customer_feedback.py \
-    /app/db/utils.py \
+    /app/db/models/telephonic_report.py \
+    /app/db/export_utils.py \
+    /app/db/telephonic_report_storage.py \
     /app/smart-flo/smartflow_bridge.py
 
 # Clean up build artifacts

@@ -69,12 +69,15 @@ RUN rm -f /app/agent/db_storage.py \
     /app/agent/web_rtc_server.py \
     /app/api/customer_api.py \
     /app/api/smartflo_client.py \
+    /app/api/smartflo_webhook.py \
     /app/db/database.py \
     /app/db/models/customer.py \
     /app/db/models/call_metadata.py \
     /app/db/models/conversation.py \
     /app/db/models/customer_feedback.py \
-    /app/db/utils.py \
+    /app/db/models/telephonic_report.py \
+    /app/db/export_utils.py \
+    /app/db/telephonic_report_storage.py \
     /app/smart-flo/smartflow_bridge.py \
     /app/scripts/backfill_feedback_with_llm.py
 

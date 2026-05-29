@@ -1,9 +1,12 @@
 import asyncio
 import base64
+import io
 import json
 import logging
 import os
+import re
 import struct
+import wave
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -20,6 +23,116 @@ from livekit.agents import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _truthy_env(name: str, default: str = "0") -> bool:
+    return (os.getenv(name, default) or "").strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _sanitize_tts_text(text: str) -> str:
+    """Optional normalizations before hitting Priya (some backends choke on Latin acronyms in parens)."""
+    t = (text or "").strip()
+    if not t:
+        return t
+    if _truthy_env("PRIYA_TTS_UNICODE_NFC"):
+        import unicodedata
+
+        t = unicodedata.normalize("NFC", t)
+    if _truthy_env("PRIYA_TTS_STRIP_LATIN_PARENS", default="1"):
+        # e.g. "एनएसीएच (NACH)" -> drop the Latin parenthetical
+        t = re.sub(r"\(\s*[A-Za-z][A-Za-z0-9.\s\-]*\s*\)", "", t)
+        t = re.sub(r"\s{2,}", " ", t).strip()
+    return t
+
+
+def _segment_long_text(text: str, max_chars: int) -> list[str]:
+    """Split long utterances near punctuation so each Priya POST stays small."""
+    text = text.strip()
+    if not text:
+        return []
+    if max_chars <= 0 or len(text) <= max_chars:
+        return [text]
+
+    def hard_split(seg: str) -> list[str]:
+        out: list[str] = []
+        rest = seg.strip()
+        while rest:
+            if len(rest) <= max_chars:
+                out.append(rest)
+                break
+            chunk = rest[:max_chars]
+            sp = chunk.rfind(" ")
+            cut = sp if sp > max_chars // 3 else max_chars
+            piece = rest[:cut].strip()
+            if piece:
+                out.append(piece)
+            rest = rest[cut:].strip()
+            if cut == max_chars and not piece:
+                rest = rest[1:] if len(rest) else ""
+        return out
+
+    sentences: list[str] = []
+    buf = ""
+
+    # Split roughly on sentence boundaries (Hindi danda / Latin punctuation / newlines).
+    for segment in re.split(r"(?<=[।.!?…])\s+|\s*\n\s*", text):
+        seg = segment.strip()
+        if not seg:
+            continue
+        candidate = (buf + " " + seg).strip() if buf else seg
+        if len(candidate) <= max_chars:
+            buf = candidate
+            continue
+        if buf:
+            sentences.extend(hard_split(buf) if len(buf) > max_chars else [buf])
+            buf = ""
+        if len(seg) <= max_chars:
+            buf = seg
+        else:
+            sentences.extend(hard_split(seg))
+
+    if buf:
+        sentences.extend(hard_split(buf) if len(buf) > max_chars else [buf])
+
+    return [s for s in sentences if s]
+
+
+def _merge_wav_bodies(parts: list[bytes]) -> bytes:
+    """Concatenate WAV PCM payloads that share identical format from each file."""
+    if not parts:
+        return b""
+    if len(parts) == 1:
+        return parts[0]
+
+    params = None
+    frames_parts: list[bytes] = []
+    for idx, wav in enumerate(parts):
+        bio = io.BytesIO(wav)
+        with wave.open(bio, "rb") as wf:
+            p = wf.getparams()
+            if idx == 0:
+                params = p
+                frames_parts.append(wf.readframes(wf.getnframes()))
+            else:
+                if (p.nchannels, p.sampwidth, p.framerate) != (
+                    params.nchannels,
+                    params.sampwidth,
+                    params.framerate,
+                ):
+                    raise APIStatusError(
+                        message=(
+                            "Priya TTS multi-segment merge: WAV format mismatch "
+                            f"({params} vs segment {idx} {p})"
+                        ),
+                        status_code=502,
+                    )
+                frames_parts.append(wf.readframes(wf.getnframes()))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wo:
+        assert params is not None
+        wo.setparams(params)
+        wo.writeframes(b"".join(frames_parts))
+    return buf.getvalue()
 
 
 PriyaTTSResponseMode = Literal["auto", "raw_audio", "json_base64"]
@@ -56,16 +169,28 @@ class _PriyaChunkedStream(tts.ChunkedStream):
         segment_id = utils.shortuuid()
         output_emitter.start_segment(segment_id=segment_id)
 
-        text = (self._text or "").strip()
+        text = _sanitize_tts_text((self._text or "").strip())
         if not text:
             output_emitter.end_input()
             return
 
-        payload: dict[str, Any] = {"text": text}
+        max_seg = max(0, int(os.getenv("PRIYA_TTS_MAX_SEGMENT_CHARS", "320")))
+        segments = _segment_long_text(text, max_seg)
         timeout_s = min(self._conn_options.timeout, self._tts._config.request_timeout_s)
         session = utils.http_context.http_session()
 
         try:
+            if len(segments) > 1:
+                wav_parts: list[bytes] = []
+                for part in segments:
+                    wav_parts.append(await self._tts._synthesize_segment(session, part, timeout_s))
+                merged = _merge_wav_bodies(wav_parts)
+                output_emitter.push(merged)
+                output_emitter.end_input()
+                return
+
+            only = segments[0]
+            payload: dict[str, Any] = {"text": only}
             async with session.post(
                 self._tts._config.url,
                 json=payload,
@@ -73,7 +198,16 @@ class _PriyaChunkedStream(tts.ChunkedStream):
             ) as resp:
                 if resp.status >= 400:
                     body = (await resp.text())[:600]
-                    raise APIStatusError(message=f"Priya TTS HTTP {resp.status}: {body}", status_code=resp.status)
+                    logger.warning(
+                        "Priya TTS HTTP error status=%s text_len=%s preview=%s",
+                        resp.status,
+                        len(only),
+                        only[:160].replace("\n", " "),
+                    )
+                    raise APIStatusError(
+                        message=f"Priya TTS HTTP {resp.status}: {body}",
+                        status_code=resp.status,
+                    )
 
                 stream_http = (os.getenv("PRIYA_TTS_STREAM_HTTP", "true") or "").strip().lower() in {
                     "1",
@@ -111,6 +245,14 @@ class PriyaTTS(tts.TTS):
     **Streaming playback:** For `audio/*` or `application/octet-stream` responses, the HTTP body
     is pushed to LiveKit in chunks as it downloads (`PRIYA_TTS_STREAM_HTTP=true`), so playback
     can start before the full file is received. JSON/base64 responses are still buffered.
+
+    **Long utterances:** If `PRIYA_TTS_MAX_SEGMENT_CHARS` (default 320) is >0 and the text is
+    longer, it is split on sentence-like boundaries; each part is synthesized and WAV PCM is
+    merged. Set to `0` to force a single request. Multi-segment mode requires compatible WAV
+    output from the server.
+
+    **Optional text cleanup:** `PRIYA_TTS_STRIP_LATIN_PARENS` (default on) removes Latin-only
+    parentheticals like ``(NACH)`` that sometimes break Indic backends.
 
     Response handling (auto):
     - If Content-Type looks like audio/*, treat body as raw audio bytes.
@@ -164,6 +306,33 @@ class PriyaTTS(tts.TTS):
 
     def synthesize(self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS) -> tts.ChunkedStream:
         return _PriyaChunkedStream(tts_instance=self, text=text, conn_options=conn_options)
+
+    async def _synthesize_segment(
+        self,
+        session: aiohttp.ClientSession,
+        text_segment: str,
+        timeout_s: float,
+    ) -> bytes:
+        """One buffered Priya synthesis (used when splitting long transcripts)."""
+        payload: dict[str, Any] = {"text": text_segment}
+        async with session.post(
+            self._config.url,
+            json=payload,
+            timeout=aiohttp.ClientTimeout(total=timeout_s),
+        ) as resp:
+            if resp.status >= 400:
+                body = (await resp.text())[:600]
+                logger.warning(
+                    "Priya TTS HTTP error (segment) status=%s text_len=%s preview=%s",
+                    resp.status,
+                    len(text_segment),
+                    text_segment[:160].replace("\n", " "),
+                )
+                raise APIStatusError(message=f"Priya TTS HTTP {resp.status}: {body}", status_code=resp.status)
+            audio_bytes = await self._read_audio_from_response(resp)
+            if not audio_bytes:
+                raise APIStatusError(message="Priya TTS returned empty audio", status_code=502)
+            return audio_bytes
 
     def _should_stream_http_response(self, resp: aiohttp.ClientResponse) -> bool:
         """Use chunked HTTP read when the response is clearly audio, not JSON."""

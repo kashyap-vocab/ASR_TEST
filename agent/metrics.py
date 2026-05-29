@@ -187,21 +187,30 @@ class MetricsTracker:
         print("─" * 70)
 
     def _print_cost_estimate(self, usage) -> None:
+        """Rough spreadsheet-style estimates only — tune via METRICS_* env (not provider invoices).
+
+        TTS characters come from LiveKit ``UsageCollector`` (actual synth text length). Priya /
+        Sarvam / ElevenLabs are **not** distinguished here unless you change the rates below.
+        """
         INPUT_COST_PER_TOKEN = 0.10 / 1_000_000
         OUTPUT_COST_PER_TOKEN = 0.40 / 1_000_000
         usd_to_inr = 95.0
 
-
         llm_cost = (
-                usage.llm_prompt_tokens * INPUT_COST_PER_TOKEN +
-                usage.llm_completion_tokens * OUTPUT_COST_PER_TOKEN
+            usage.llm_prompt_tokens * INPUT_COST_PER_TOKEN
+            + usage.llm_completion_tokens * OUTPUT_COST_PER_TOKEN
         )
         stt_cost = (usage.stt_audio_duration / 60) * 0.0058
-        tts_cost = (usage.tts_characters_count / 10000) * 0.33
+        # Legacy placeholder: ₹-style rough number, not mapped to Priya infra cost.
+        try:
+            tts_usd_per_10k = float(os.getenv("METRICS_TTS_USD_PER_10K_CHARS", "0.33").strip() or "0.33")
+        except ValueError:
+            tts_usd_per_10k = 0.33
+        tts_cost = (usage.tts_characters_count / 10000) * tts_usd_per_10k
 
         total = llm_cost + stt_cost + tts_cost
 
-        print("\n💰 COST ESTIMATE")
+        print("\n💰 COST ESTIMATE (illustrative — set METRICS_TTS_USD_PER_10K_CHARS=0 if Priya has no marginal $/char)")
         print("─" * 70)
         print(f"LLM:                     ${llm_cost:>10.6f}  (Rs.{llm_cost * usd_to_inr:>10.4f})")
         print(f"STT:                     ${stt_cost:>10.6f}  (Rs.{stt_cost * usd_to_inr:>10.4f})")

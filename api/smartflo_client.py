@@ -67,7 +67,8 @@ class SmartfloClient:
                     "customer_number": to_number,
                     "async": 1,
                     "caller_id": caller_id,
-                    "call_timeout": call_timeout
+                    "call_timeout": call_timeout,
+                    "get_call_id": 1,
                 }
                 request_headers = {"Content-Type": "application/json"}
             else:
@@ -92,9 +93,11 @@ class SmartfloClient:
             # Ensure agreement_no is passed as the custom_identifier so the 
             # webhook can link back to the correct Customer/CallMetadata record.
             if custom_params:
-                # If custom_identifier is explicitly provided, use it. 
-                # Otherwise, fallback to agreement_no.
-                cid = custom_params.get("custom_identifier") or custom_params.get("agreement_no")
+                cid = (
+                    custom_params.get("room_name")
+                    or custom_params.get("custom_identifier")
+                    or custom_params.get("agreement_no")
+                )
                 if cid:
                     payload["custom_identifier"] = str(cid)
             # ──────────────────────────────────────────────────────────────────
@@ -110,6 +113,8 @@ class SmartfloClient:
                 data = response.json()
 
                 call_sid = data.get("call_sid") or data.get("callSid") or data.get("sid") or data.get("id")
+                if not call_sid:
+                    call_sid = data.get("call_id")
                 status = data.get("status", "initiated")
                 success = data.get("success", True)
 
@@ -135,30 +140,42 @@ class SmartfloClient:
             logger.error(f"Smartflo initiation failed: {str(e)}", exc_info=True)
             return {"success": False, "status": "failed", "error": str(e)}
 
-    # ... get_call_status and hangup_call remain exactly as they were ...
-    async def get_call_status(self, call_sid: str) -> Dict[str, Any]:
+    async def get_call_records(
+        self,
+        call_id: Optional[str] = None,
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+        limit: Optional[int] = 20,
+    ) -> Dict[str, Any]:
+        """Fetch SmartFlo CDR rows from /v1/call/records."""
+        base_url = os.getenv(
+            "SMARTFLO_CDR_API_URL",
+            "https://api-smartflo.tatateleservices.com/v1/call/records",
+        )
+        params: Dict[str, Any] = {}
+        if call_id:
+            params["call_id"] = call_id
+        if from_date:
+            params["from_date"] = from_date
+        if to_date:
+            params["to_date"] = to_date
+        if limit:
+            params["limit"] = str(limit)
+
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=20.0) as client:
                 response = await client.get(
-                    f"{self.api_url}/calls/{call_sid}",
-                    headers=self.headers
+                    base_url,
+                    params=params,
+                    headers=self.headers,
                 )
                 response.raise_for_status()
-                return {"success": True, "data": response.json()}
+                data = response.json()
+                return {"success": True, "data": data}
         except Exception as e:
+            logger.error("SmartFlo CDR fetch failed: %s", e, exc_info=True)
             return {"success": False, "error": str(e)}
 
-    async def hangup_call(self, call_sid: str) -> Dict[str, Any]:
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.post(
-                    f"{self.api_url}/calls/{call_sid}/hangup",
-                    headers=self.headers
-                )
-                response.raise_for_status()
-                return {"success": True, "message": "Call terminated"}
-        except Exception as e:
-            return {"success": False, "error": str(e)}
 
 # Singleton instance logic remains the same
 _smartflo_client = None

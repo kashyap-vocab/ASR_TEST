@@ -24,6 +24,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from api.smartflo_client import get_smartflo_client
+from db.telephonic_report_storage import upsert_from_call_initiated
 from db.database import get_db, SessionLocal
 from db.models import Customer, CallMetadata
 
@@ -222,7 +223,11 @@ async def _call_one_customer(
             smartflo_client = get_smartflo_client()
             call_result = await smartflo_client.initiate_call(
                 to_number=phone_number,
-                custom_params={"customer_name": customer_name, "agreement_no": agreement_no},
+                custom_params={
+                    "customer_name": customer_name,
+                    "agreement_no": agreement_no,
+                    "room_name": room_name,
+                },
             )
 
             if not call_result["success"]:
@@ -233,6 +238,15 @@ async def _call_one_customer(
                         call_meta.updated_at = datetime.now()
                         db.commit()
                 raise Exception(call_result.get("message", "SmartFlo trigger failed"))
+
+            call_sid = call_result.get("call_sid")
+            if call_sid:
+                upsert_from_call_initiated(
+                    call_sid=str(call_sid),
+                    customer_number=phone_number,
+                    did=os.getenv("SMARTFLO_FROM_NUMBER"),
+                    custom_identifier=room_name,
+                )
 
             # ── STEP 4: Poll for terminal status ──────────────────────────────
             final_status = await _wait_for_call_completion(room_name)

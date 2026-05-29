@@ -6,6 +6,7 @@ on:
       - main
       - dev
       - stable-callflow
+      - pilot
     paths:
       - 'smart-flo/**'
       - 'smartflo.Dockerfile'

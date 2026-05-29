@@ -60,19 +60,29 @@ elif [ -d "venv/bin" ]; then
     source venv/bin/activate
 else
     echo -e "${YELLOW}No venv found, using system Python.${NC}"
+    echo -e "${YELLOW}Tip: create one with: python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt${NC}"
 fi
-echo "Python: $(which python)"
+
+if command -v python &>/dev/null; then
+    PYTHON=python
+elif command -v python3 &>/dev/null; then
+    PYTHON=python3
+else
+    echo -e "${RED}ERROR: python or python3 not found on PATH.${NC}"
+    exit 1
+fi
+echo "Python: $($PYTHON -c 'import sys; print(sys.executable)')"
 
 # Turn detector (MultilingualModel) needs ONNX + vocab from Hugging Face cached locally.
 # Without this, jobs fail with: Could not find file "model_q8.onnx" / "languages.json".
 echo -e "\n${CYAN}Downloading LiveKit plugin assets (turn detector) if missing...${NC}"
 cd "$PROJECT_ROOT"
-python agent/web_rtc_server.py download-files
+$PYTHON agent/web_rtc_server.py download-files
 
 # ---- Step 3: Start LiveKit Agent ----
 echo -e "\n${GREEN}[3/4] Starting LiveKit Agent...${NC}"
 cd "$PROJECT_ROOT"
-python agent/web_rtc_server.py dev &
+$PYTHON agent/web_rtc_server.py dev &
 AGENT_PID=$!
 echo -e "Agent PID: ${AGENT_PID}"
 
@@ -80,9 +90,9 @@ echo -e "Agent PID: ${AGENT_PID}"
 sleep 3
 
 # ---- Step 4: Start API Server (serves frontend + API + WebSocket bridge) ----
-echo -e "\n${GREEN}[4/4] Starting API Server on port 8000 (5 workers)...${NC}"
+echo -e "\n${GREEN}[4/4] Starting API Server on port 8000...${NC}"
 cd "$PROJECT_ROOT"
-python api/main.py &
+$PYTHON api/main.py &
 API_PID=$!
 echo -e "API PID: ${API_PID}"
 
@@ -102,14 +112,16 @@ if [ "$1" = "--ngrok" ]; then
 
         # Wait for ngrok to start and extract URL
         sleep 3
-        NGROK_URL=$(curl -s http://localhost:4040/api/tunnels 2>/dev/null | python -c "import sys,json; t=json.load(sys.stdin)['tunnels']; print(next((x['public_url'] for x in t if 'https' in x['public_url']), t[0]['public_url'] if t else 'N/A'))" 2>/dev/null || echo "N/A")
+        NGROK_URL=$(curl -s http://localhost:4040/api/tunnels 2>/dev/null | $PYTHON -c "import sys,json; t=json.load(sys.stdin)['tunnels']; print(next((x['public_url'] for x in t if 'https' in x['public_url']), t[0]['public_url'] if t else 'N/A'))" 2>/dev/null || echo "N/A")
 
         if [ "$NGROK_URL" != "N/A" ]; then
             echo -e "  Global URL: ${GREEN}${NGROK_URL}${NC}"
             echo -e "  SmartFlo WS: ${GREEN}${NGROK_URL/https/wss}/smartflo/stream${NC}"
+            echo -e "  SmartFlo Webhook: ${GREEN}${NGROK_URL}/smartflo/webhook${NC}"
             echo ""
-            echo -e "  ${YELLOW}Update your SmartFlo dashboard WebSocket URL to:${NC}"
-            echo -e "  ${CYAN}${NGROK_URL/https/wss}/smartflo/stream${NC}"
+            echo -e "  ${YELLOW}Update your SmartFlo dashboard:${NC}"
+            echo -e "  WebSocket URL → ${CYAN}${NGROK_URL/https/wss}/smartflo/stream${NC}"
+            echo -e "  Webhook URL   → ${CYAN}${NGROK_URL}/smartflo/webhook${NC} (Outbound / Click to Call / Hangup)"
         else
             echo -e "  ${YELLOW}ngrok started but could not extract URL. Check http://localhost:4040${NC}"
         fi

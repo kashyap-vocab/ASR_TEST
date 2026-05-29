@@ -1,55 +1,26 @@
 import asyncio
 import base64
 import json
+import logging
 import os
 from datetime import datetime, timezone
 
 import audioop
 from dotenv import load_dotenv
-from fastapi import FastAPI, WebSocket
+from fastapi import WebSocket
 from livekit import api, rtc
 
-# Import ORM components
 from db.database import SessionLocal
 from db.models import CallMetadata
+from db.telephonic_report_storage import (
+    schedule_cdr_enrichment,
+    upsert_from_stream_start,
+    upsert_from_stream_stop,
+)
 
 load_dotenv()
 
-
-def _set_call_status_active(room_name: str) -> None:
-    """Update call_metadata status to 'active' using call_id (Primary Key)."""
-    with SessionLocal() as db:
-        try:
-            # Optimized PK lookup
-            call = db.query(CallMetadata).get(room_name)
-            if call:
-                call.call_status = 'active'
-                call.updated_at = datetime.now(timezone.utc)
-                db.commit()
-                print(f"[BRIDGE] 📞 [ORM] status → 'active' for room: {room_name}")
-        except Exception as e:
-            db.rollback()
-            print(f"[BRIDGE] ⚠️ ORM Error (Active): {e}")
-
-
-def _set_call_status_terminal(room_name: str, status: str = "completed") -> None:
-    """Ensure the Auto-Dialer stops polling by setting a terminal status via ORM."""
-    with SessionLocal() as db:
-        try:
-            call = db.query(CallMetadata).get(room_name)
-            if call:
-                call.call_status = status
-                call.updated_at = datetime.now(timezone.utc)
-                db.commit()
-                print(f"[BRIDGE] 🏁 [ORM] status → '{status}' for room: {room_name}")
-        except Exception as e:
-            db.rollback()
-            print(f"[BRIDGE] ⚠️ ORM Error (Terminal): {e}")
-
-
-# ── App Logic ────────────────────────────────────────────────────────────────
-
-app = FastAPI()
+logger = logging.getLogger(__name__)
 
 LIVEKIT_URL = os.getenv('LIVEKIT_URL')
 LIVEKIT_API_KEY = os.getenv('LIVEKIT_API_KEY')
@@ -57,8 +28,30 @@ LIVEKIT_API_SECRET = os.getenv('LIVEKIT_API_SECRET')
 SMARTFLO_FROM_NUMBER = os.getenv('SMARTFLO_FROM_NUMBER') or os.getenv('SMARTFLO_PHONE_NUMBER', '')
 
 
+def _set_call_status_active(room_name: str) -> None:
+    """Update call_metadata status to 'active' using call_id (Primary Key)."""
+    with SessionLocal() as db:
+        try:
+            call = db.query(CallMetadata).get(room_name)
+            if call:
+                call.call_status = 'active'
+                call.updated_at = datetime.now(timezone.utc)
+                db.commit()
+                logger.info("[BRIDGE] status → active for room: %s", room_name)
+        except Exception as e:
+            db.rollback()
+            logger.warning("[BRIDGE] ORM error setting active for %s: %s", room_name, e)
+
+
+def _finalize_stream(bridge: "SmartfloLiveKitBridge") -> None:
+    """Update telephonic_report once when the SmartFlo media stream ends."""
+    upsert_from_stream_stop(str(bridge.call_sid), "completed")
+    schedule_cdr_enrichment(str(bridge.call_sid))
+
+
 def normalize_phone(number: str) -> str:
-    if not number: return number
+    if not number:
+        return number
     clean = str(number).strip().replace(" ", "").replace("-", "").lstrip('+')
     if clean.startswith('91') and len(clean) > 10:
         clean = clean[2:]
@@ -72,7 +65,6 @@ class SmartfloLiveKitBridge:
         self.call_sid = call_sid
         self.account_sid = account_sid
 
-        # Resolve customer phone to match Route 1 naming convention
         self.customer_phone = self._resolve_customer_phone(from_number, to_number)
         self.room_name = f"call-{self.customer_phone}"
         self.room = None
@@ -117,7 +109,7 @@ class SmartfloLiveKitBridge:
                 payload = json.loads(data.data.decode("utf-8"))
                 if payload.get("action") == "hangup":
                     self._closed.set()
-            except:
+            except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
                 pass
 
         await self.room.connect(LIVEKIT_URL, token.to_jwt())
@@ -135,7 +127,8 @@ class SmartfloLiveKitBridge:
     async def forward_livekit_to_smartflo(self, track: rtc.AudioTrack):
         audio_stream = rtc.AudioStream(track, sample_rate=8000, num_channels=1, frame_size_ms=20)
         async for event in audio_stream:
-            if self._closed.is_set(): break
+            if self._closed.is_set():
+                break
             pcm = event.frame.data.tobytes()
             mulaw = audioop.lin2ulaw(pcm, 2)
             try:
@@ -145,7 +138,7 @@ class SmartfloLiveKitBridge:
                     "media": {"payload": base64.b64encode(mulaw).decode(), "chunk": self.chunk_counter}
                 })
                 self.chunk_counter += 1
-            except:
+            except Exception:
                 break
 
     async def send_smartflo_audio_to_livekit(self, audio_payload: str):
@@ -156,24 +149,23 @@ class SmartfloLiveKitBridge:
                                    samples_per_channel=len(pcm_data) // 2)
             await self.audio_source.capture_frame(frame)
         except Exception as e:
-            print(f"[BRIDGE] Audio capture error: {e}")
+            logger.warning("[BRIDGE] Audio capture error: %s", e)
 
 
-# ── WebSocket Endpoint ────────────────────────────────────────────────────────
-
-@app.websocket("/smartflo/stream")
 async def smartflo_websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
     bridge = None
+    stream_finalized = False
     try:
         while True:
-            if bridge and bridge._closed.is_set(): break
+            if bridge and bridge._closed.is_set():
+                break
 
             try:
                 message = await asyncio.wait_for(websocket.receive_text(), timeout=0.5)
             except asyncio.TimeoutError:
                 continue
-            except:
+            except Exception:
                 break
 
             data = json.loads(message)
@@ -188,19 +180,27 @@ async def smartflo_websocket_endpoint(websocket: WebSocket):
                 )
                 bridge.ws = websocket
                 await bridge.setup_livekit()
-                # Use the room_name (Primary Key) for the ORM update
                 _set_call_status_active(bridge.room_name)
+                upsert_from_stream_start(
+                    call_sid=str(start_data.get("callSid") or ""),
+                    from_number=data.get("from") or start_data.get("from"),
+                    to_number=data.get("to") or start_data.get("to"),
+                    stream_sid=start_data.get("streamSid"),
+                )
 
             elif event == "media" and bridge:
                 payload = data.get("media", {}).get("payload")
-                if payload: await bridge.send_smartflo_audio_to_livekit(payload)
+                if payload:
+                    await bridge.send_smartflo_audio_to_livekit(payload)
 
             elif event == "stop":
-                if bridge: _set_call_status_terminal(bridge.room_name, "completed")
+                if bridge and not stream_finalized:
+                    _finalize_stream(bridge)
+                    stream_finalized = True
                 break
 
     finally:
         if bridge:
-            # Ensure DB is updated even if WebSocket drops unexpectedly
-            _set_call_status_terminal(bridge.room_name, "completed")
+            if not stream_finalized:
+                _finalize_stream(bridge)
             await bridge.teardown()

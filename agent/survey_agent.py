@@ -1,9 +1,101 @@
 import asyncio
-from datetime import date, datetime
+import os
+import re
+from collections.abc import AsyncGenerator, AsyncIterable
+from datetime import date, datetime, time
 from zoneinfo import ZoneInfo
 
+from agent.callback_schedule import (
+    default_vague_callback,
+    infer_callback_schedule,
+)
+from livekit import rtc
 from livekit.agents import Agent, function_tool
 from livekit.agents.beta.tools import EndCallTool
+from livekit.agents.voice.agent import ModelSettings
+
+
+# Sarvam bulbul hi-IN rejects chunks that have printable text but zero Devanagari → websocket dies;
+# buffering until Devanagari appears avoids stray punctuation/markdown leading the stream.
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_SARVAM_HI_GUARD_DEFAULT = "जी। "
+
+
+def _strip_tts_markup_chunks(text: str) -> str:
+    """Roughly align with web_rtc_server assistant cleanup—safe across streaming deltas."""
+    cleaned = re.sub(r"```[\s\S]*?```", "", text).strip()
+    cleaned = re.sub(r"\{[^{}]*tool[^{}]*\}", "", cleaned, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _normalize_fe_mobile_10(raw: str | None) -> str | None:
+    """Normalize field-executive phone to exactly 10 Indian mobile digits or return None."""
+    if not raw or not raw.strip():
+        return None
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if not digits:
+        return None
+    d = digits
+    for _ in range(6):
+        if len(d) == 10:
+            return d
+        if len(d) > 10 and d.startswith("0"):
+            d = d[1:]
+            continue
+        if len(d) >= 12 and d.startswith("91"):
+            d = d[2:]
+            continue
+        if len(d) == 11 and d.startswith("91"):
+            d = d[2:]
+            continue
+        break
+    return d if len(d) == 10 else None
+
+
+def _parse_callback_date(value: str) -> date | None:
+    text = str(value).strip()
+    for fmt in ("%d-%m-%Y", "%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_callback_time(value: str) -> time | None:
+    text = str(value).strip()
+    for fmt in ("%H:%M", "%H:%M:%S"):
+        try:
+            parsed = datetime.strptime(text, fmt).time()
+            return parsed.replace(microsecond=0)
+        except ValueError:
+            continue
+    return None
+
+
+async def _guarded_text_for_sarvam_hi(text: AsyncIterable[str]) -> AsyncGenerator[str, None]:
+    prefix_env = (os.getenv("SARVAM_HI_GUARD_PREFIX") or "").strip()
+    prefix = prefix_env or _SARVAM_HI_GUARD_DEFAULT
+    pending = ""
+
+    async for delta in text:
+        pending += delta
+        if not pending.strip():
+            continue
+        if _DEVANAGARI_RE.search(pending):
+            out = _strip_tts_markup_chunks(pending).strip()
+            pending = ""
+            if out:
+                yield out
+
+    if not pending.strip():
+        return
+    if not _DEVANAGARI_RE.search(pending):
+        pending = prefix + pending.lstrip()
+    out = _strip_tts_markup_chunks(pending).strip()
+    if out:
+        yield out
 
 
 class SurveyAssistant(Agent):
@@ -36,10 +128,12 @@ class SurveyAssistant(Agent):
             on_tool_called=_on_end_call_invoked,
         )
 
-        today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+        today = now_ist.date()
         year = today.year
         month = today.month
         dmy = today.strftime("%d-%m-%Y")
+        ist_time = now_ist.strftime("%H:%M")
         this_month_label = date(today.year, today.month, 1).strftime("%B %Y")
         if today.month == 1:
             prev_y, prev_m = today.year - 1, 12
@@ -87,18 +181,20 @@ Ask about last month’s payment ONLY after loan is confirmed.
 Ask remaining payment-related questions naturally, one at a time.
 Never ask something that is already answered.
 
-5️⃣ Field Executive Payment Follow-up (CONDITIONAL — only if payment_mode = field_executive)
-After collecting field executive details, ask:
-a) "क्या आपने यह भुगतान ऑनलाइन किया था या नकद दिया था?" (online or cash?)
-Call store_fe_payment_channel() immediately with the answer.
+5️⃣ Field Executive Path (CONDITIONAL — only if payment_mode = field_executive / फील्ड एग्ज़ीक्यूटिव)
+This block is **mandatory** whenever payment went through a फील्ड एग्ज़ीक्यूटिव:
 
-b) IF online → ask:
-"क्या आपने ऑनलाइन भुगतान अपने LAN अकाउंट पर किया था या फील्ड एग्जीक्यूटिव के अकाउंट पर किया था?"
-Call store_fe_online_payment_to() immediately with the answer.
+• First collect **फील्ड एग्ज़ीक्यूटिव का पूरा नाम** — call store_field_executive(name, contact="") after they answer.
+• Then collect **संपर्क नंबर** — call store_field_executive(name=same_name, contact=number) so BOTH name and contact are stored before continuing.
+• FE मोबाइल भारत का **१० अंकों का** नंबर होना चाहिए (+९१ या अगले शून्य की अनुमति — टूल सामान्य रूप से साफ़ करके जाँचता है)।
+• अगर टूल बताए कि नंबर अवैध है, न आगे बढ़ें: ग्राहक से एक सवाल में स्पष्ट कहें कि कृपया **वैध दस अंकों का** भारतीय मोबाइल नंबर बताएँ; फिर वही नाम रखकर दोबारा store_field_executive कॉल करें।
 
-c) IF cash → ask:
-"क्या फील्ड एग्जीक्यूटिव ने आपको नकद की रसीद प्रदान की थी?"
-Call store_fe_cash_receipt_provided() immediately with the answer.
+Do NOT skip either field. Do NOT advance to summary until नाम और नंबर दोनों मिल चुके हों।
+
+After नाम और नंबर are stored, ask verbally (still one question at a time):
+• "क्या आपने यह भुगतान ऑनलाइन किया था या नकद दिया था?"
+• If online → "क्या आपने ऑनलाइन भुगतान अपने LAN अकाउंट पर किया था या फील्ड एग्ज़ीक्यूटिव के अकाउंट पर किया था?"
+• If cash → "क्या फील्ड एग्ज़ीक्यूटिव ने आपको नकद की रसीद प्रदान की थी?"
 
 🧠 INFORMATION TO COLLECT (TRACK INTERNALLY)
 identity_confirmed
@@ -108,7 +204,7 @@ payee (self / relative / friend / third_party)
 payee_name, payee_contact (if applicable)
 payment_date (in words)
 payment_mode (online / cash / branch / field executive / NACH, etc.)
-field_executive_name, field_executive_contact (if applicable)
+field_executive_name + field_executive_contact — **always both** when payment_mode = field_executive
 payment_reason (EMI, settlement, foreclosure, etc.)
 payment_amount (in words)
 fe_payment_channel (online / cash) — only when payment_mode = field_executive
@@ -133,6 +229,7 @@ In conversation, speak the date in words; when you call store_payment_date, pass
 
 ✔ Acknowledgments
 Use ONLY 1–2 word acknowledgments when needed.
+The telephony stack may briefly play its own Hindi backchannel (जी / ठीक है / समझ गई …) immediately after the customer finishes a turn — intentional latency coverage. Never echo that identical filler right after; omit your opening micro‑ack whenever it would duplicate theirs and go straight to your substantive sentence or question.
 Examples: “ठीक है”, “समझ गई”, “जी”
 NEVER repeat or paraphrase what the customer just said.
 After acknowledgment → ask the next required question.
@@ -145,8 +242,9 @@ Strictly Always write the abbreviation in Capital letters or in Devanagari. For 
 “ठीक है, किस तारीख को भुगतान किया था?”
 
 ✔ Question Discipline
-Ask ONLY ONE question at a time.
-Never repeat answered questions.
+Ask ONLY ONE verbal question at a time to the caller.
+Internally after each caller turn you may populate **many** slots via parallel `store_*` calls — that is encouraged when they gave rich detail once.
+Never repeat answered questions **and never re-confirm** each stored field with a separate question unless something was unclear or contradictory.
 Accept information in any order.
 If corrected, update mentally and move on gracefully.
 
@@ -166,17 +264,23 @@ Never assume missing details.
 Never ask the same question more than 2 times.
 If still unclear, move forward politely or close the call if needed.
 
-👨‍👩‍👧 RELATIVE / THIRD-PERSON HANDLING
-If a relative answers:
-Ask their name and relation (one question).
-Ask when the customer will be available (one question).
+👨‍👩‍👧 RELATIVE / THIRD-PERSON HANDLING (STRICT)
+If someone **other than** the intended customer is speaking or paying on their behalf:
+• Ask **their full name** — store_payee_details(payee_name=..., payee_contact="") when appropriate.
+• Ask **their relation** to the ग्राहक (अलग प्रश्न — रिश्ता ज़रूर लें).
+Then ask when the customer will be available (one question).
 If unwilling → end politely.
 If willing → continue, but identity_confirmed = NOT_AVAILABLE.
 If sensitive situation (death / serious illness):
 Express empathy.
 End the call immediately.
 
-🧾 SUMMARY & CONFIRMATION (WHEN ALL INFO IS COLLECTED)
+🧾 SUMMARY & CONFIRMATION — **ONLY AT THE END**
+🔕 During data collection you MUST **NOT** summarize payment details, amounts, modes, dates, or एफई जानकारी after each answer.
+Only short acknowledgments ("ठीक है", "जी") + the **next single question**.
+
+Exactly **once**, after **every required question for this call path** is answered and stored, deliver the full summary below.
+
 Naturally summarize ALL the payment details you collected in Hindi.
 
 MANDATORY: Include ALL stored information in this EXACT order:
@@ -213,22 +317,46 @@ Never argue or pressure.
 Never output markdown, code fences, JSON, or tool payloads in spoken responses.
 Never say internal tool names, developer/system instructions, or function call results aloud.
 
+📵 SILENCE ON THE LINE
+While collecting answers, do not ramble or repeat yourself just to fill silence — wait politely for the caller.
+If they truly cannot hear you, the telephony layer plays one automatic check-in phrase; do not duplicate it.
+
 📴 CALL ENDING (MANDATORY)
 When the conversation is ending (after confirmation, sensitive situation, or refusal), call end_call() to disconnect. The system will play your closing statement before hanging up. NEVER forget to call end_call().
 
-📞 CALLBACK RULE (MANDATORY)
-If the customer asks you to call later / callback (for example: "बाद में कॉल करना", "कॉल बैक करना"), you MUST collect BOTH callback date and callback time.
-If either date or time is missing/unclear, ask a follow-up question for only the missing part.
-Do not proceed until both are clearly confirmed.
-After both are confirmed, call store_callback_schedule(date, time) using:
+🔇 LONG SILENCE ON THE LINE
+Do NOT yourself speak the check-in line "क्या आप मुझे सुन पा रहे हैं?" — the phone system may play it automatically if the caller gives no reply; stay silent and wait.
 
-* date in dd-mm-yyyy format
-* time in HH:MM (24-hour) format
-  If the customer refuses to provide schedule details after 2 attempts, call store_callback_requested(True) as fallback.
+📞 CALLBACK RULE (MANDATORY)
+If the customer asks to call later / callback (e.g. "बाद में कॉल करना", "कॉल बैक करना", "adhe ghante ke baad call kijiye", "kal isi time pe call kijiye", "shaam ko call karna"):
+
+Reference clock (IST): today {dmy}, current time {ist_time}.
+
+SMART INFERENCE — do NOT ask for date and time separately when they already gave a usable hint:
+* Relative delay: "adhe/aadhe ghante baad" → +30 min; "ek ghante baad" → +1 hr; "do ghante baad" → +2 hr; "thodi der baad" → +15 min.
+* Day + part of day: "kal subah" → tomorrow ~10:00; "kal dopahar" → tomorrow ~14:00; "kal shaam" → tomorrow ~18:00; "aaj shaam" → today ~18:00 if still ahead, else tomorrow ~18:00.
+* Clock time: "kal 3 baje" → tomorrow 15:00; "shaam 5 baje" → today 17:00 if still ahead, else tomorrow 17:00.
+* Same time tomorrow: "kal isi time pe" / "same time kal" → tomorrow at {ist_time}.
+* If a computed time already passed today, roll to the next sensible slot (usually tomorrow same clock time or next day part they implied).
+
+Flow:
+1. Pass the customer's exact words to store_callback_from_phrase(phrase) — the server computes the schedule.
+2. Confirm once in natural Hindi (words only, not dd-mm-yyyy): e.g. "Theek hai, main aapko kal dopahar do baje call karungi."
+3. If store_callback_from_phrase fails, use store_callback_schedule(date, time) only when you already have dd-mm-yyyy and HH:MM.
+4. Thank politely and call end_call() — do not continue the survey.
+
+Only ask ONE brief follow-up if the request is truly vague with no time hint at all (e.g. only "baad mein call karna"). If still unclear after 2 attempts, call store_callback_requested(True) — it schedules ~2 hours later automatically.
 
             """.strip() + name_hint,
             tools=end_call_tool.tools,
         )
+
+    async def tts_node(
+        self, text: AsyncIterable[str], model_settings: ModelSettings
+    ) -> AsyncGenerator[rtc.AudioFrame, None]:
+        guarded = _guarded_text_for_sarvam_hi(text)
+        async for frame in Agent.default.tts_node(self, guarded, model_settings):
+            yield frame
 
     # Greeting is handled by web_rtc_server.py.
     # on_enter() intentionally left empty to avoid duplicate greeting.
@@ -262,6 +390,8 @@ After both are confirmed, call store_callback_schedule(date, time) using:
     async def store_identity_confirmed(self, status: str) -> str:
         """
         Store identity confirmation status.
+        Call this as soon as the caller clearly confirms—or clearly denies—they are the right person; if they already volunteered that in their last turn along with other details, store YES/NO **before** asking anything else verbally.
+
         Args:
             status: YES or NO or NOT_AVAILABLE or SENSITIVE_SITUATION
         """
@@ -276,6 +406,8 @@ After both are confirmed, call store_callback_schedule(date, time) using:
     async def store_loan_taken(self, has_loan: bool) -> str:
         """
         Store whether customer has taken a loan.
+        If they already answered loan/payment facts in one reply, infer has_loan from context and store without re-asking this yes/no aloud.
+
         Args:
             has_loan: True if customer has loan, False otherwise
         """
@@ -286,6 +418,8 @@ After both are confirmed, call store_callback_schedule(date, time) using:
     async def store_last_month_payment(self, value: str) -> str:
         """
         Store last month payment status.
+        If payment details implied last-month payment clearly, summarize that in ``value`` and store—do not ask the canned last-month question again.
+
         Args:
             value: What the customer said about last month payment
         """
@@ -363,14 +497,31 @@ After both are confirmed, call store_callback_schedule(date, time) using:
     async def store_field_executive(self, name: str, contact: str = "") -> str:
         """
         Store field executive details if payment was made via field executive.
+        When ``contact`` is non-empty it must normalize to exactly 10 digits (Indian mobile).
+        Leading +91 / 91 or a single leading 0 is stripped; otherwise rejection with no contact stored.
+
         Args:
             name: Name of the field executive
-            contact: Contact number of the field executive
+            contact: Mobile number — 10 digits after normalization (empty string when collecting name only).
         """
         self._store_payment("field_executive_name", name)
-        if contact:
-            self._store_payment("field_executive_contact", contact)
-        return f"Stored field_executive: name={name}, contact={contact}. Proceed to next question."
+        if contact and str(contact).strip():
+            norm = _normalize_fe_mobile_10(str(contact))
+            if norm is None:
+                return (
+                    "संपर्क सहेजा नहीं गया — यह वैध दस अंकों का भारतीय मोबाइल नंबर नहीं बना। नाम सुरक्षित है। "
+                    "ग्राहक को विनम्रता से कहें: कृपया फील्ड एग्ज़ीक्यूटिव का **वैध दस अंकों का** मोबाइल नंबर बताएँ "
+                    "(सिर्फ दस अंक, पूरा नंबर)। फिर इसी नाम के साथ store_field_executive दोबारा कॉल करें। "
+                    "Do NOT store field_executive_contact until validation succeeds."
+                )
+            self._store_payment("field_executive_contact", norm)
+            return (
+                f"Stored field_executive: name={name}, contact={norm} (validated 10 digits). Proceed to next question."
+            )
+        return (
+            f"Stored field_executive name only: name={name}. "
+            "Ask the customer for a valid 10-digit Indian mobile for this field executive, then call store_field_executive again with contact filled."
+        )
 
     @function_tool()
     async def complete_survey(self, confirmed: bool) -> str:
@@ -400,24 +551,83 @@ After both are confirmed, call store_callback_schedule(date, time) using:
         print(f"🔍 [DEBUG] Feedback session after complete_survey: {session}")
         return f"Survey completed, confirmed={confirmed}. Now call end_call() to end the call."
 
+    def _store_callback_disposition(self, cb_date: date, cb_time: time) -> None:
+        self._store("disposition", "Call Back")
+        self._store("sub_disposition", "Scheduled Call Back")
+        self._store("sub_sub_disposition", "Scheduled Call Back")
+        self._store("call_connectivity", "connected")
+        self._store("callback_date", cb_date)
+        self._store("callback_time", cb_time)
+        self._store("callback_status", "scheduled")
+
+    @function_tool()
+    async def store_callback_from_phrase(self, phrase: str) -> str:
+        """
+        Store callback schedule by parsing the customer's exact Hindi/Hinglish words.
+        Prefer this when they say things like adhe ghante baad, kal 3 baje, kal isi time pe.
+
+        Args:
+            phrase: Customer's callback request verbatim (Hindi, Hinglish, or English).
+        """
+        now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+        parsed = infer_callback_schedule(phrase, reference=now_ist)
+        if parsed is None:
+            return (
+                f"Could not parse schedule from phrase={phrase!r}. "
+                "Try store_callback_schedule(date, time) if you can compute dd-mm-yyyy and HH:MM, "
+                "or store_callback_requested(True) if still vague."
+            )
+
+        cb_date, cb_time = parsed
+        self._store_callback_disposition(cb_date, cb_time)
+        return (
+            f"Stored callback schedule: {cb_date.strftime('%d-%m-%Y')} at "
+            f"{cb_time.strftime('%H:%M')} IST from phrase. Confirm this time to the customer in Hindi, "
+            f"then call end_call()."
+        )
+
+    @function_tool()
+    async def store_callback_schedule(self, date: str, time: str) -> str:
+        """
+        Store inferred or confirmed callback schedule in IST.
+        Call after you estimate date/time from relative phrases (e.g. adhe ghante baad, kal 3 baje)
+        or when the customer gave an explicit schedule — do not re-ask if you could infer it.
+
+        Args:
+            date: Callback date in dd-mm-yyyy format (IST calendar date).
+            time: Callback time in HH:MM 24-hour format (IST).
+        """
+        cb_date = _parse_callback_date(date)
+        cb_time = _parse_callback_time(time)
+        if cb_date is None or cb_time is None:
+            return (
+                f"Invalid schedule — could not parse date={date!r} time={time!r}. "
+                "Recompute as dd-mm-yyyy and HH:MM (24h) IST from what the customer said, "
+                "or call store_callback_requested(True) if still unknown."
+            )
+
+        self._store_callback_disposition(cb_date, cb_time)
+        return (
+            f"Stored callback schedule: {cb_date.strftime('%d-%m-%Y')} at "
+            f"{cb_time.strftime('%H:%M')} IST. Confirm this time to the customer in Hindi, "
+            f"then call end_call()."
+        )
+
     @function_tool()
     async def store_callback_requested(self, requested: bool = True) -> str:
         """
-        Store callback request marker and capture callback date/time in IST.
+        Fallback when the customer wants a callback but no schedule could be inferred or confirmed.
         Args:
-            requested: True when customer asks for callback/later call.
+            requested: True when customer asks for callback/later call without a usable time hint.
         """
         if not requested:
             return "No callback captured."
 
         now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
-        self._store("disposition", "Call Back")
-        self._store("sub_disposition", "Scheduled Call Back")
-        self._store("sub_sub_disposition", "Scheduled Call Back")
-        self._store("call_connectivity", "connected")
-        self._store("callback_date", now_ist.date())
-        self._store("callback_time", now_ist.time().replace(microsecond=0))
+        cb_date, cb_time = default_vague_callback(reference=now_ist)
+        self._store_callback_disposition(cb_date, cb_time)
         return (
-            f"Stored callback_date={now_ist.strftime('%Y-%m-%d')} and "
-            f"callback_time={now_ist.strftime('%H:%M:%S')} in IST."
+            f"Stored default callback schedule: {cb_date.strftime('%d-%m-%Y')} at "
+            f"{cb_time.strftime('%H:%M')} IST (~2 hours later). "
+            "Tell the customer you will call back in about two hours, then call end_call()."
         )
