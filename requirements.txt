@@ -1,0 +1,23 @@
+# LiveKit
+livekit-agents>=0.12.0
+livekit>=0.17.0
+livekit-api>=0.7.0
+
+# Audio
+numpy>=1.24.0
+scipy>=1.11.0
+soundfile>=0.12.1
+
+# Networking
+aiohttp>=3.9.0
+websockets>=12.0
+
+# Utilities
+python-dotenv>=1.0.0
+loguru>=0.7.2
+rich>=13.7.0
+click>=8.1.7
+
+# Testing
+pytest>=8.0.0
+pytest-asyncio>=0.23.0
