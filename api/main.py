@@ -28,14 +28,14 @@ from api.auto_dialer import router as auto_dialer_router
 
 # Callback queue + scheduler
 from api.callback_api import router as callback_router
-from api.callback_scheduler import periodic_callback_scheduler
+# from api.callback_scheduler import periodic_callback_scheduler
 
 # SmartFlo webhook (Tata Tele CDR)
 from api.smartflo_webhook import router as smartflo_webhook_router
 
 # Import Smartflo bridge WebSocket handler
 from smartflow_bridge import smartflo_websocket_endpoint
-from api.feedback_backfill_scheduler import periodic_feedback_backfill
+# from api.feedback_backfill_scheduler import periodic_feedback_backfill
 
 from db.database import engine, Base
 from db.init_db import (
@@ -53,14 +53,15 @@ async def lifespan(_app: FastAPI):
     apply_customer_data_schema_patches(engine)
     apply_customer_feedback_schema_patches(engine)
     apply_telephonic_report_schema_patches(engine)
-    stop_event = asyncio.Event()
-    backfill_task = asyncio.create_task(periodic_feedback_backfill(stop_event))
-    callback_task = asyncio.create_task(periodic_callback_scheduler(stop_event))
+    # stop_event = asyncio.Event()
+    # backfill_task = asyncio.create_task(periodic_feedback_backfill(stop_event))
+    # callback_task = asyncio.create_task(periodic_callback_scheduler(stop_event))
     try:
         yield
     finally:
-        stop_event.set()
-        await asyncio.gather(backfill_task, callback_task, return_exceptions=True)
+        pass
+        # stop_event.set()
+        # await asyncio.gather(backfill_task, return_exceptions=True)
 
 
 # Create main app

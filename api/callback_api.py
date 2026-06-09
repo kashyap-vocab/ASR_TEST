@@ -11,8 +11,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
-from agent.callback_schedule import callback_datetime_ist, is_callback_due
-from api.callback_scheduler import dial_callback_feedback, get_scheduler_state
+# from agent.callback_schedule import callback_datetime_ist, is_callback_due
+# from api.callback_scheduler import dial_callback_feedback, get_scheduler_state
 from db.database import get_db
 from db.models import CustomerFeedback
 
@@ -42,7 +42,8 @@ def _serialize_callback(row: CustomerFeedback, now: datetime | None = None) -> C
     ref = now or datetime.now(IST)
     scheduled = None
     if row.callback_date and row.callback_time:
-        scheduled = callback_datetime_ist(row.callback_date, row.callback_time).isoformat()
+        # scheduled = callback_datetime_ist(row.callback_date, row.callback_time).isoformat()
+        scheduled = datetime.combine(row.callback_date, row.callback_time, tzinfo=IST).isoformat()
 
     return CallbackResponse(
         id=row.id,
@@ -54,9 +55,10 @@ def _serialize_callback(row: CustomerFeedback, now: datetime | None = None) -> C
         scheduled_at=scheduled,
         callback_status=row.callback_status,
         callback_dialed_at=row.callback_dialed_at.isoformat() if row.callback_dialed_at else None,
-        is_due=is_callback_due(row.callback_date, row.callback_time, reference=ref)
-        if row.callback_status == "scheduled"
-        else False,
+        # is_due=is_callback_due(row.callback_date, row.callback_time, reference=ref)
+        # if row.callback_status == "scheduled"
+        # else False,
+        is_due=False,
         disposition=row.disposition,
         sub_disposition=row.sub_disposition,
         created_at=row.created_at.isoformat() if row.created_at else None,
@@ -103,26 +105,27 @@ async def list_due_callbacks(db: Session = Depends(get_db)):
         .order_by(CustomerFeedback.callback_date.asc(), CustomerFeedback.callback_time.asc())
         .all()
     )
-    return [
-        _serialize_callback(row, now)
-        for row in rows
-        if is_callback_due(row.callback_date, row.callback_time, reference=now)
-    ]
+    # return [
+    #     _serialize_callback(row, now)
+    #     for row in rows
+    #     if is_callback_due(row.callback_date, row.callback_time, reference=now)
+    # ]
+    return []
 
 
-@router.get("/callbacks/scheduler/status")
-async def callback_scheduler_status():
-    return get_scheduler_state()
+# @router.get("/callbacks/scheduler/status")
+# async def callback_scheduler_status():
+#     return get_scheduler_state()
 
 
-@router.post("/callbacks/{feedback_id}/dial")
-async def dial_callback_now(feedback_id: int):
-    result = await dial_callback_feedback(feedback_id, wait_for_completion=True)
-    if not result.get("success") and result.get("message") == "Callback not found":
-        raise HTTPException(status_code=404, detail=result["message"])
-    if not result.get("success"):
-        raise HTTPException(status_code=400, detail=result.get("message", "Dial failed"))
-    return result
+# @router.post("/callbacks/{feedback_id}/dial")
+# async def dial_callback_now(feedback_id: int):
+#     result = await dial_callback_feedback(feedback_id, wait_for_completion=True)
+#     if not result.get("success") and result.get("message") == "Callback not found":
+#         raise HTTPException(status_code=404, detail=result["message"])
+#     if not result.get("success"):
+#         raise HTTPException(status_code=400, detail=result.get("message", "Dial failed"))
+#     return result
 
 
 @router.post("/callbacks/{feedback_id}/cancel")

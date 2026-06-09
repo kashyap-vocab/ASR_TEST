@@ -10,7 +10,7 @@ import asyncio
 import logging
 import os
 
-from scripts.backfill_feedback_with_llm import run_backfill_once
+# from scripts.backfill_feedback_with_llm import run_backfill_once
 
 logger = logging.getLogger(__name__)
 
@@ -42,13 +42,14 @@ async def periodic_feedback_backfill(stop_event: asyncio.Event) -> None:
 
     while not stop_event.is_set():
         try:
-            result = await asyncio.to_thread(run_backfill_once)
-            logger.info(
-                "LLM feedback backfill pass finished: inserted=%s updated=%s skipped=%s",
-                result.get("inserted"),
-                result.get("updated"),
-                result.get("skipped"),
-            )
+            # result = await asyncio.to_thread(run_backfill_once)
+            # logger.info(
+            #     "LLM feedback backfill pass finished: inserted=%s updated=%s skipped=%s",
+            #     result.get("inserted"),
+            #     result.get("updated"),
+            #     result.get("skipped"),
+            # )
+            pass
         except Exception as e:
             logger.error("LLM feedback backfill pass failed: %s", e, exc_info=True)
 

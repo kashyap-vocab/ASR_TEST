@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from agent.callback_schedule import is_callback_due
+# from agent.callback_schedule import is_callback_due
 from api.outbound_calls import initiate_outbound_call
 from db.database import SessionLocal, engine
 from db.models import Customer, CustomerFeedback
@@ -188,8 +188,8 @@ def _claim_due_callbacks(limit: int) -> list[dict[str, Any]]:
         for row in rows:
             if len(claimed) >= limit:
                 break
-            if not is_callback_due(row.callback_date, row.callback_time, reference=now):
-                continue
+            # if not is_callback_due(row.callback_date, row.callback_time, reference=now):
+            #     continue
 
             customer = _resolve_customer(db, row)
             if not customer:
