@@ -62,8 +62,10 @@ from livekit.agents import (
     metrics as lk_metrics,
     room_io,
 )
-from livekit.plugins import deepgram, noise_cancellation, silero
+# from livekit.plugins import deepgram  # replaced by in-house CustomASR
+from livekit.plugins import noise_cancellation, silero
 
+from agent.custom_asr import CustomASRSTT
 from agent.metrics import MetricsTracker
 from agent.priya_tts import PriyaTTS
 
@@ -101,22 +103,36 @@ def _silero_min_silence_s() -> float:
     return max(0.05, ms / 1000.0)
 
 
-def _deepgram_endpointing_ms() -> int:
-    raw = (os.getenv("DEEPGRAM_ENDPOINTING_MS") or "25").strip().lower()
-    if raw in ("disable", "none", "off"):
-        return 0
-    try:
-        return max(0, int(float(raw)))
-    except ValueError:
-        return 25
+# def _deepgram_endpointing_ms() -> int:
+#     raw = (os.getenv("DEEPGRAM_ENDPOINTING_MS") or "25").strip().lower()
+#     if raw in ("disable", "none", "off"):
+#         return 0
+#     try:
+#         return max(0, int(float(raw)))
+#     except ValueError:
+#         return 25
 
 
 def _session_endpointing_delays() -> tuple[float, float]:
-    min_s = max(0.0, _env_float("AGENT_MIN_ENDPOINTING_DELAY_S", 0.1))
-    max_s = max(0.0, _env_float("AGENT_MAX_ENDPOINTING_DELAY_S", 0.4))
+    # Prefer MIN/MAX_ENDPOINTING_DELAY from .env; fall back to AGENT_* keys.
+    min_s = max(0.0, _env_float("MIN_ENDPOINTING_DELAY", _env_float("AGENT_MIN_ENDPOINTING_DELAY_S", 0.6)))
+    max_s = max(0.0, _env_float("MAX_ENDPOINTING_DELAY", _env_float("AGENT_MAX_ENDPOINTING_DELAY_S", 1.8)))
     if min_s > max_s:
         min_s, max_s = max_s, min_s
     return min_s, max_s
+
+
+def _build_stt() -> CustomASRSTT:
+    """In-house WebSocket ASR — configured via ASR_API_URL and ASR_* in .env."""
+    asr_url = (os.getenv("ASR_API_URL") or "").strip()
+    if not asr_url:
+        raise ValueError("ASR_API_URL is required for CustomASR (e.g. ws://host:5074/ws/transcribe)")
+    return CustomASRSTT(
+        base_url=asr_url,
+        language=(os.getenv("ASR_LANGUAGE") or "hi-IN").strip(),
+        sample_rate=_env_int("ASR_SAMPLE_RATE", 16000),
+        chunk_size=_env_int("ASR_CHUNK_SIZE", 640),
+    )
 
 
 def _build_tts() -> PriyaTTS:
@@ -146,14 +162,16 @@ def prewarm(proc: agents.JobProcess):
     print("🔥 PREWARMING MODELS...")
     vad_min_silence_s = _silero_min_silence_s()
     proc.userdata["vad"] = silero.VAD.load(min_silence_duration=vad_min_silence_s)
-    dg_endpoint = _deepgram_endpointing_ms()
-    proc.userdata["stt"] = deepgram.STT(
-        model="nova-3",
-        language="hi",
-        interim_results=True,
-        no_delay=True,
-        endpointing_ms=dg_endpoint,
-    )
+    proc.userdata["stt"] = _build_stt()
+    # --- Deepgram (disabled) ---
+    # dg_endpoint = _deepgram_endpointing_ms()
+    # proc.userdata["stt"] = deepgram.STT(
+    #     model="nova-3",
+    #     language="hi",
+    #     interim_results=True,
+    #     no_delay=True,
+    #     endpointing_ms=dg_endpoint,
+    # )
 
 
 async def my_agent(ctx: agents.JobContext):
@@ -192,14 +210,15 @@ async def my_agent(ctx: agents.JobContext):
 
     min_endpoint_s, max_endpoint_s = _session_endpointing_delays()
     silero_s = _silero_min_silence_s()
-    dg_ms = _deepgram_endpointing_ms()
     logger.info(
-        "[%s] EOU tuning — min/max_endpointing_delay=%.3fs/%.3fs, silero=%.3fs, deepgram=%sms",
+        "[%s] ASR: CustomASR (%s, %s Hz, chunk=%s) | EOU min/max=%.3fs/%.3fs silero=%.3fs",
         call_id,
+        os.getenv("ASR_API_URL", ""),
+        os.getenv("ASR_SAMPLE_RATE", "16000"),
+        os.getenv("ASR_CHUNK_SIZE", "640"),
         min_endpoint_s,
         max_endpoint_s,
         silero_s,
-        dg_ms,
     )
 
     session = AgentSession(
